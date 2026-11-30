@@ -25,3 +25,17 @@ except camusdb.IntegrityError as exc:
 | `NotSupportedError` | A feature that the server or the driver does not have. |
 | `InternalError` | A statement after a failed statement in the same transaction, or a server fault. |
 | `InterfaceError` | A wrong use of the driver, such as a closed connection. |
+
+## Connection failures
+
+When a request to a node fails, the driver raises an `OperationalError`. The code tells you if the
+server received the request:
+
+| Code | Name in `camusdb.codes` | What happened | Can you send the request again? |
+| --- | --- | --- | --- |
+| `CADB0001` | `ENDPOINT_UNREACHABLE` | The driver could not connect to the node. | Yes. The request was not sent. |
+| `CADB0000` | `UNKNOWN` | The connection failed or timed out after the request was sent. | Only when it is safe to run the request two times. The server can execute the request before the failure, so the outcome is unknown. |
+
+The driver also uses `CADB0000` for an error that has no other code. The driver does not send the
+request again for either code, and `camusdb.is_retryable(exc)` is false for both. The .NET and
+TypeScript drivers use the two codes in the same way.

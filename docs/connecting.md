@@ -50,4 +50,5 @@ conn = camusdb.connect(endpoint="http://a:5095,http://b:5095,http://c:5095", dat
 - The driver sends each statement to the next node in turn.
 - A transaction stays on the node where it began.
 - When a node does not answer, the driver raises an `OperationalError` and skips that node for 30
-  seconds. The driver does not send the request again, because the server can already have run it.
+  seconds. The driver does not send the request again. The error code tells you if the request was
+  sent. See [Connection failures](errors.md#connection-failures).

@@ -34,13 +34,22 @@ def client_options(config: Config) -> dict[str, Any]:
 
 
 def translate_transport_error(pool: EndpointPool, endpoint: str, exc: httpx.HTTPError) -> Error:
-    """Map an httpx failure to a driver error, and pause an endpoint that did not answer."""
+    """Map an httpx failure to a driver error, and pause an endpoint that did not answer.
+
+    Only a failed connect is ``CADB0001``: the request was not sent, so it is safe to send again.
+    Every other failure is ``CADB0000``, because the server can already have executed the request.
+    The .NET and TypeScript drivers use the two codes in the same way.
+    """
     if isinstance(exc, httpx.TimeoutException) and not isinstance(exc, httpx.ConnectTimeout):
         # The server may still be working on the request, so the endpoint is not marked.
         return OperationalError(f"the request to {endpoint} timed out", codes.UNKNOWN)
-    if isinstance(exc, httpx.TransportError):
+    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
         pool.mark_unreachable(endpoint)
         return proto.unreachable(endpoint, exc)
+    if isinstance(exc, httpx.TransportError):
+        # A reset or a broken response after the request was sent, or part of it.
+        pool.mark_unreachable(endpoint)
+        return proto.connection_lost(endpoint, exc)
     return OperationalError(proto.sanitize(exc), codes.UNKNOWN)
 
 

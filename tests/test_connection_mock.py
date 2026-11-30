@@ -699,6 +699,79 @@ def test_an_unreachable_endpoint_is_paused(server, connect):
         conn.execute("SELECT 1")
 
 
+# Only a failed connect is CADB0001, as in the .NET and TypeScript drivers: the request was not sent.
+# A failure after the request was sent is CADB0000, because the server can already have executed it.
+# Each case has its own port, because connections to the same endpoints share one pool.
+TRANSPORT_FAILURES = [
+    pytest.param(httpx.ConnectError, codes.ENDPOINT_UNREACHABLE, 9210, id="connect-refused"),
+    pytest.param(httpx.ConnectTimeout, codes.ENDPOINT_UNREACHABLE, 9211, id="connect-timeout"),
+    pytest.param(httpx.ReadError, codes.UNKNOWN, 9212, id="reset-after-send"),
+    pytest.param(httpx.WriteError, codes.UNKNOWN, 9213, id="write-failed"),
+    pytest.param(httpx.RemoteProtocolError, codes.UNKNOWN, 9214, id="no-response"),
+]
+
+
+def _fail_with(error):
+    def handler(request):
+        raise error("connection failed", request=request)
+
+    return handler
+
+
+def _check_transport_failure(exc, code, endpoint):
+    assert isinstance(exc, camusdb.OperationalError)
+    assert exc.code == code
+    assert not camusdb.is_retryable(exc)
+    if code == codes.UNKNOWN:
+        assert "outcome is unknown" in exc.message
+    # The endpoint is paused for each of these failures.
+    assert EndpointPool.for_endpoints((endpoint,)).is_quarantined(endpoint)
+
+
+@pytest.mark.parametrize(("error", "code", "port"), TRANSPORT_FAILURES)
+def test_only_a_failed_connect_is_endpoint_unreachable(connect, error, code, port):
+    endpoint = f"http://localhost:{port}"
+    conn = connect(endpoint=endpoint, autocommit=True)
+    conn._transport._client = httpx.Client(transport=httpx.MockTransport(_fail_with(error)))
+    with pytest.raises(camusdb.OperationalError) as info:
+        conn.execute("SELECT 1")
+    _check_transport_failure(info.value, code, endpoint)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("error", "code", "port"), TRANSPORT_FAILURES)
+async def test_async_only_a_failed_connect_is_endpoint_unreachable(error, code, port):
+    import camusdb.aio
+
+    endpoint = f"http://localhost:{port + 100}"
+    conn = await camusdb.aio.connect(endpoint=endpoint, database="test", autocommit=True)
+    conn._transport._client = httpx.AsyncClient(transport=httpx.MockTransport(_fail_with(error)))
+    try:
+        with pytest.raises(camusdb.OperationalError) as info:
+            await conn.execute("SELECT 1")
+        _check_transport_failure(info.value, code, endpoint)
+    finally:
+        await conn.close()
+
+
+class _ResetStream(httpx.SyncByteStream):
+    """A response body that the server resets after its first line."""
+
+    def __iter__(self):
+        yield json.dumps({"status": "ok", "columns": [{"name": "x", "type": 2}]}).encode() + b"\n"
+        raise httpx.ReadError("connection reset by peer")
+
+
+def test_a_stream_reset_after_its_first_line_is_not_endpoint_unreachable(server, connect):
+    server.handlers["/execute-sql-query-stream"] = lambda body, req: httpx.Response(
+        200, stream=_ResetStream()
+    )
+    conn = connect(endpoint="http://localhost:9220", autocommit=True)
+    with pytest.raises(camusdb.OperationalError) as info:
+        list(conn.cursor().stream("SELECT x FROM t"))
+    _check_transport_failure(info.value, codes.UNKNOWN, "http://localhost:9220")
+
+
 def test_a_writable_cte_runs_as_a_write_with_the_autocommit_options(server, connect):
     conn = connect(autocommit=True, isolation_level="ReadCommitted")
     conn.execute("WITH x AS (SELECT 1) DELETE FROM t")

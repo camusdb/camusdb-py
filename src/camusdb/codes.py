@@ -8,7 +8,12 @@ reaches :attr:`camusdb.Error.code` as it is.
 from __future__ import annotations
 
 # Client-side codes.
+# The code of an error that has no other code. A request that was sent and then lost (a reset
+# connection, a timeout) has this code: the server can already have executed it, so its outcome is
+# unknown.
 UNKNOWN = "CADB0000"
+# The driver could not connect to the endpoint (connection refused, name not resolved, connect
+# timeout), so the request was not sent and is safe to send again. The driver pauses the endpoint.
 ENDPOINT_UNREACHABLE = "CADB0001"
 
 # The code of an unhandled server failure. Its message holds a reference to the server log.

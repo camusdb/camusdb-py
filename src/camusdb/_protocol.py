@@ -15,7 +15,7 @@ from typing import Any, ParamSpec, TypeVar
 
 from . import codes
 from ._codec import Column, WireValue, decode_row, read_schema
-from .errors import Error, InterfaceError, ProgrammingError, error_for_code
+from .errors import Error, InterfaceError, OperationalError, ProgrammingError, error_for_code
 from .types import ColumnType, IsolationLevel, Locking
 
 NDJSON = "application/x-ndjson"
@@ -436,6 +436,16 @@ def sanitize(text: Any) -> str:
 
 
 def unreachable(endpoint: str, cause: BaseException) -> Error:
+    """The driver could not connect to ``endpoint``, so the request was not sent."""
     return error_for_code(
         codes.ENDPOINT_UNREACHABLE, f"{endpoint} is unreachable: {sanitize(cause)}"
+    )
+
+
+def connection_lost(endpoint: str, cause: BaseException) -> Error:
+    """The connection to ``endpoint`` failed after the request was sent: its outcome is unknown."""
+    return OperationalError(
+        f"the connection to {endpoint} failed during the request, so its outcome is unknown: "
+        f"{sanitize(cause)}",
+        codes.UNKNOWN,
     )
