@@ -43,7 +43,8 @@ class ConnectionState:
 
     def __init__(self, config: Config, row_factory: RowFactory | None) -> None:
         self.config = config
-        self.database = config.database
+        # None when the connection names no database. Read it through `database`.
+        self.database_name: str | None = config.database
         self.row_factory: RowFactory = row_factory or tuple_row
         self.closed = False
         self._autocommit = config.autocommit
@@ -104,7 +105,23 @@ class ConnectionState:
         self._check_settable("the database")
         if not name:
             raise ProgrammingError("a database name is required", codes.INVALID_INPUT)
-        self.database = name
+        self.database_name = name
+
+    @property
+    def database(self) -> str:
+        """The database for a call that runs against one.
+
+        That is a statement, a transaction, ``create_database()`` and ``drop_database()`` with no
+        name, and the branch calls with no name. A connection without a database can still create,
+        branch, drop and list databases by name, ping, read node stats and run backups. Such a
+        connection used to be refused at connect(), so admin code had to name some other database
+        that the call never used.
+
+        Raises ProgrammingError when the connection names no database.
+        """
+        if self.database_name is None:
+            raise ProgrammingError("a database is required", codes.INVALID_INPUT)
+        return self.database_name
 
     def options(
         self,

@@ -34,7 +34,8 @@ DEFAULT_BACKUP_TIMEOUT = 300.0
 @dataclass(frozen=True)
 class Config:
     endpoints: tuple[str, ...]
-    database: str
+    # None when the connection names no database. See ConnectionState.database.
+    database: str | None
     user: str | None = None
     password: str | None = field(default=None, repr=False)
     access_token: str | None = field(default=None, repr=False)
@@ -194,9 +195,11 @@ def build_config(dsn: str | None, overrides: Mapping[str, Any]) -> Config:
         )
 
     endpoints = _endpoints(settings.pop("endpoint", None))
+    # Optional: a connection that only creates, branches or drops databases by name needs none. A
+    # statement on such a connection raises "a database is required"; see ConnectionState.database.
     database = settings.pop("database", None)
-    if not database:
-        raise ProgrammingError("a database is required", codes.INVALID_INPUT)
+    if database is not None and not str(database):
+        raise ProgrammingError("a database name cannot be empty", codes.INVALID_INPUT)
 
     http_version = str(settings.pop("http_version", "1.1")).strip()
     if http_version not in {"1.1", "2", "2.0", "3", "3.0"}:
@@ -215,7 +218,7 @@ def build_config(dsn: str | None, overrides: Mapping[str, Any]) -> Config:
 
     config = Config(
         endpoints=endpoints,
-        database=str(database),
+        database=None if database is None else str(database),
         user=_optional_str(settings.pop("user", None)),
         password=_optional_str(settings.pop("password", None), strip=False),
         access_token=_optional_str(settings.pop("access_token", None)),

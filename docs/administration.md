@@ -16,6 +16,33 @@ conn.database = "shop_test"  # use another database on this connection
 
 Without a name, these methods use the connection's database.
 
+### A connection without a database
+
+A connection that only creates, branches, drops or lists databases by name does not need
+`database`. Connect with `endpoint` only:
+
+```python
+with camusdb.connect(endpoint="http://localhost:5095", autocommit=True) as admin:
+    # or: camusdb.connect("Endpoint=http://localhost:5095", autocommit=True)
+    admin.create_database("shop", if_not_exists=True)
+    admin.create_branch("shop_test", source="shop")
+    admin.drop_database("shop_test")
+```
+
+On such a connection, `ping()`, `node_stats()` and `backups` also work. `conn.database` is an empty
+string. These calls raise `ProgrammingError` `a database is required` (code `CADB0400`) before the
+driver sends anything:
+
+- a statement (`execute`, `executemany`, `stream`, `insert`),
+- `transaction()`,
+- `create_database()`, `drop_database()`, `show_branches()` and `show_ancestors()` with no name, and
+  `create_branch()` with no `source`.
+
+Set `conn.database = "name"` to use a database. After that, the statements work.
+
+Up to 0.2.4, `connect()` raised `a database is required` without `database`. Admin code had to name
+some database, which the admin calls did not use.
+
 ## Node statistics
 
 `node_stats()` gives the disk, CPU and memory of one node:

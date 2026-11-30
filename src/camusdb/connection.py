@@ -224,7 +224,8 @@ class Connection:
 
     @property
     def database(self) -> str:
-        return self._state.database
+        """The database that statements run against, or an empty string when there is none."""
+        return self._state.database_name or ""
 
     @database.setter
     def database(self, name: str) -> None:
@@ -271,7 +272,7 @@ class Connection:
 
     def __repr__(self) -> str:
         status = "closed" if self.closed else "open"
-        return f"<camusdb.Connection {status} database={self.database!r} endpoints={list(self.endpoints)!r}>"
+        return f"<camusdb.Connection {status} database={self._state.database_name!r} endpoints={list(self.endpoints)!r}>"
 
     # --- Shortcuts --------------------------------------------------------------------------------
 
@@ -343,7 +344,7 @@ class Connection:
     def create_database(self, name: str | None = None, *, if_not_exists: bool = False) -> None:
         """Create a database: ``name``, or the connection's database."""
         self._state.check_open()
-        name = name or self.database
+        name = name or self._state.database
         body = {"databaseName": name, "ifNotExists": if_not_exists}
         self._with_create_retry(
             lambda: proto.expect_ok(
@@ -360,7 +361,7 @@ class Connection:
         self._state.check_open()
         body = self._transport.post(
             proto.DROP_DATABASE,
-            {"databaseName": name or self.database},
+            {"databaseName": name or self._state.database},
             fallback="drop database failed",
         )
         proto.expect_ok(body, "drop database failed")
@@ -369,17 +370,20 @@ class Connection:
         self, name: str, source: str | None = None, *, if_not_exists: bool = False
     ) -> None:
         """Create the copy-on-write branch ``name`` of ``source`` (the connection's database by default)."""
-        sql = proto.create_branch_sql(name, source or self.database, if_not_exists)
-        self._with_create_retry(lambda: self._admin(proto.EXECUTE_NON_QUERY, sql), False)
+        source = source or self._state.database
+        sql = proto.create_branch_sql(name, source, if_not_exists)
+        self._with_create_retry(lambda: self._admin(proto.EXECUTE_NON_QUERY, sql, source), False)
 
     def show_branches(self, name: str | None = None) -> list[Branch]:
         """Every branch that descends from a database, at any depth."""
-        body = self._admin(proto.EXECUTE_QUERY, proto.show_branches_sql(name or self.database))
+        name = name or self._state.database
+        body = self._admin(proto.EXECUTE_QUERY, proto.show_branches_sql(name), name)
         return proto.branches_from(proto.parse_query(body))
 
     def show_ancestors(self, name: str | None = None) -> list[Branch]:
         """The chain of databases that a branch descends from, nearest parent first."""
-        body = self._admin(proto.EXECUTE_QUERY, proto.show_ancestors_sql(name or self.database))
+        name = name or self._state.database
+        body = self._admin(proto.EXECUTE_QUERY, proto.show_ancestors_sql(name), name)
         return proto.branches_from(proto.parse_query(body))
 
     def node_stats(self, endpoint: str | None = None) -> NodeStats:
@@ -400,10 +404,12 @@ class Connection:
             self._backups = Backups(self)
         return self._backups
 
-    def _admin(self, route: str, sql: str) -> dict[str, Any]:
-        # A server-level statement: it runs outside the connection's transaction.
+    def _admin(self, route: str, sql: str, target: str) -> dict[str, Any]:
+        # A server-level statement: it runs outside the connection's transaction. It carries the
+        # connection's database, or ``target`` (a database the statement names) when there is none.
         self._state.check_open()
-        return self._transport.post(route, proto.sql_body(self.database, sql, None, None, None))
+        database = self._state.database_name or target
+        return self._transport.post(route, proto.sql_body(database, sql, None, None, None))
 
     def _with_create_retry(self, create: Callable[[], object], if_not_exists: bool) -> None:
         # Concurrent creates can collide while the server allocates the database id; that conflict

@@ -226,6 +226,22 @@ def test_branches(endpoint, database, table):
             conn.drop_database(branch)
 
 
+def test_an_admin_connection_needs_no_database(endpoint, database):
+    branch = f"{database}_admin"
+    other = f"{database}_other"
+    with camusdb.connect(endpoint=endpoint, autocommit=True) as admin:
+        admin.create_branch(branch, database)
+        try:
+            admin.create_database(other)
+            assert branch in [b.database for b in admin.show_branches(database)]
+            assert database in [b.database for b in admin.show_ancestors(branch)]
+            with pytest.raises(camusdb.ProgrammingError, match=r"a database is required$"):
+                admin.execute("SELECT 1")
+            admin.drop_database(other)
+        finally:
+            admin.drop_database(branch)
+
+
 def test_create_database_if_not_exists_is_idempotent(conn):
     conn.create_database(if_not_exists=True)
     with pytest.raises(camusdb.ProgrammingError) as info:

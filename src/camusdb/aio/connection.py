@@ -204,7 +204,8 @@ class AsyncConnection:
 
     @property
     def database(self) -> str:
-        return self._state.database
+        """The database that statements run against, or an empty string when there is none."""
+        return self._state.database_name or ""
 
     @database.setter
     def database(self, name: str) -> None:
@@ -237,7 +238,7 @@ class AsyncConnection:
 
     def __repr__(self) -> str:
         status = "closed" if self.closed else "open"
-        return f"<camusdb.aio.AsyncConnection {status} database={self.database!r} endpoints={list(self.endpoints)!r}>"
+        return f"<camusdb.aio.AsyncConnection {status} database={self._state.database_name!r} endpoints={list(self.endpoints)!r}>"
 
     # --- Shortcuts --------------------------------------------------------------------------------
 
@@ -299,7 +300,7 @@ class AsyncConnection:
         self, name: str | None = None, *, if_not_exists: bool = False
     ) -> None:
         self._state.check_open()
-        body = {"databaseName": name or self.database, "ifNotExists": if_not_exists}
+        body = {"databaseName": name or self._state.database, "ifNotExists": if_not_exists}
 
         async def create() -> None:
             proto.expect_ok(
@@ -315,7 +316,7 @@ class AsyncConnection:
         self._state.check_open()
         body = await self._transport.post(
             proto.DROP_DATABASE,
-            {"databaseName": name or self.database},
+            {"databaseName": name or self._state.database},
             fallback="drop database failed",
         )
         proto.expect_ok(body, "drop database failed")
@@ -323,23 +324,22 @@ class AsyncConnection:
     async def create_branch(
         self, name: str, source: str | None = None, *, if_not_exists: bool = False
     ) -> None:
-        sql = proto.create_branch_sql(name, source or self.database, if_not_exists)
+        source = source or self._state.database
+        sql = proto.create_branch_sql(name, source, if_not_exists)
 
         async def create() -> None:
-            await self._admin(proto.EXECUTE_NON_QUERY, sql)
+            await self._admin(proto.EXECUTE_NON_QUERY, sql, source)
 
         await self._with_create_retry(create, False)
 
     async def show_branches(self, name: str | None = None) -> list[Branch]:
-        body = await self._admin(
-            proto.EXECUTE_QUERY, proto.show_branches_sql(name or self.database)
-        )
+        name = name or self._state.database
+        body = await self._admin(proto.EXECUTE_QUERY, proto.show_branches_sql(name), name)
         return proto.branches_from(proto.parse_query(body))
 
     async def show_ancestors(self, name: str | None = None) -> list[Branch]:
-        body = await self._admin(
-            proto.EXECUTE_QUERY, proto.show_ancestors_sql(name or self.database)
-        )
+        name = name or self._state.database
+        body = await self._admin(proto.EXECUTE_QUERY, proto.show_ancestors_sql(name), name)
         return proto.branches_from(proto.parse_query(body))
 
     async def node_stats(self, endpoint: str | None = None) -> NodeStats:
@@ -356,11 +356,11 @@ class AsyncConnection:
             self._backups = AsyncBackups(self)
         return self._backups
 
-    async def _admin(self, route: str, sql: str) -> dict[str, Any]:
+    async def _admin(self, route: str, sql: str, target: str) -> dict[str, Any]:
+        # See Connection._admin.
         self._state.check_open()
-        return await self._transport.post(
-            route, proto.sql_body(self.database, sql, None, None, None)
-        )
+        database = self._state.database_name or target
+        return await self._transport.post(route, proto.sql_body(database, sql, None, None, None))
 
     async def _with_create_retry(
         self, create: Callable[[], Awaitable[None]], if_not_exists: bool

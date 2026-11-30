@@ -70,9 +70,9 @@ class TestBuildConfig:
         with pytest.raises(camusdb.ProgrammingError, match="not an endpoint"):
             build_config(None, {"endpoint": "localhost:5095", "database": "d"})
 
-    def test_a_database_is_required(self):
-        with pytest.raises(camusdb.ProgrammingError, match="database"):
-            build_config("Endpoint=http://a:1", {})
+    def test_a_database_is_optional(self):
+        # A statement on such a connection raises instead; see tests/test_no_database.py.
+        assert build_config("Endpoint=http://a:1", {}).database is None
 
     @pytest.mark.parametrize(
         "endpoint", ["http://localhost:1", "http://127.0.0.1:1", "http://[::1]:1", "https://db:1"]
