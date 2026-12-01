@@ -10,7 +10,7 @@ from . import _protocol as proto
 from . import _sql, codes
 from ._codec import encode_parameters
 from ._config import Config, coerce_isolation, coerce_locking
-from .errors import InterfaceError, InternalError, ProgrammingError
+from .errors import Error, InterfaceError, InternalError, ProgrammingError, error_for_code
 from .rows import RowFactory, RowMaker, tuple_row
 from .types import IsolationLevel, Locking
 
@@ -18,10 +18,122 @@ from .types import IsolationLevel, Locking
 # same transaction, never replayed from the start: the commit may already have applied.
 MAX_FINALIZE_ATTEMPTS = 10
 
+# The shortest wait for the answer to a COMMIT or ROLLBACK, in seconds. The server retries a finalize
+# whose outcome is not known for up to transaction_finalize_retry_budget_ms (15 s by default) before it
+# answers, and the 10 s default timeout gave up first: the application then got an unclassified
+# timeout (CADB0000) for a commit that the server decided seconds later. A server with a larger budget
+# needs a `timeout` above it, which this floor then lets through.
+FINALIZE_TIMEOUT_FLOOR = 20.0
+
+# How many times a COMMIT or ROLLBACK whose answer did not arrive is sent again. With the floor above,
+# a lost answer means that the node or the network failed, and the server refuses a copy of a finalize
+# that still runs: one resend finds the outcome when the server kept it, and more would only make the
+# wait longer.
+MAX_LOST_ANSWER_RESENDS = 1
+
 
 def finalize_delay(attempt: int) -> float:
     """50 ms x 2^attempt, at most 3.2 s: the server's contract for an unresolved finalize."""
     return 0.05 * (1 << min(attempt, 6))
+
+
+def finalize_timeout(timeout: float) -> float:
+    """The timeout of a COMMIT or ROLLBACK: the connection's ``timeout``, never below the floor.
+
+    A statement keeps the connection's ``timeout``.
+    """
+    return max(timeout, FINALIZE_TIMEOUT_FLOOR)
+
+
+class FinalizeRetry:
+    """The retry rules of one COMMIT or ROLLBACK. The sync and the async connection share them.
+
+    The connection sends the finalize with :attr:`timeout`. After each error, :meth:`resend` says if
+    the connection sends the same finalize again, on the same transaction:
+
+    * ``CADB0509`` from the server: the outcome is not resolved yet. Send again, up to
+      ``MAX_FINALIZE_ATTEMPTS`` attempts, then raise it.
+    * No answer within the timeout, after the request was sent: the server can still finalize the
+      transaction, so from then on the outcome is unknown. Send again one time. A second lost answer
+      raises ``CADB0509``.
+    * After a lost answer, ``CADB0501``: the lost attempt still runs on the server. Send again, up to
+      ``MAX_FINALIZE_ATTEMPTS`` attempts. Any other error raises ``CADB0509``: the lost attempt can
+      have committed, so no later error can say that the commit failed.
+    * Any other error, with no lost answer: raise it as it is.
+
+    With ``resend_lost_answer`` False, the first lost answer raises ``CADB0509`` at once. A rollback
+    that the driver makes on its own uses it: its error is dropped, and the server rolls back an idle
+    transaction itself, so a second wait would only delay the caller.
+    """
+
+    def __init__(
+        self, path: str, endpoint: str, timeout: float, *, resend_lost_answer: bool
+    ) -> None:
+        commit = path == proto.COMMIT_TRANSACTION
+        self.name = "COMMIT" if commit else "ROLLBACK"
+        self.fallback = "commit failed" if commit else "rollback failed"
+        self.timeout = finalize_timeout(timeout)
+        self._endpoint = endpoint
+        self._resend_lost_answer = resend_lost_answer
+        # The first attempt whose answer did not arrive. From then on, the outcome is unknown whatever
+        # a later attempt answers short of success: the lost attempt can have committed.
+        self._lost_answer: Error | None = None
+        self._lost_answers = 0
+
+    def resend(self, exc: Error, attempt: int) -> bool:
+        """Whether to send the finalize again after ``exc``, the error of ``attempt`` (0 is the first).
+
+        False means that the caller raises ``exc`` as it is. When the outcome stays unknown, this raises
+        ``CADB0509``, chained from ``exc``.
+        """
+        last_attempt = attempt >= MAX_FINALIZE_ATTEMPTS
+        if exc.code == codes.TRANSACTION_FINALIZE_UNRESOLVED:
+            return not last_attempt
+        if isinstance(exc, proto.AnswerTimeout):
+            if self._lost_answer is None:
+                self._lost_answer = exc
+            self._lost_answers += 1
+            if (
+                not self._resend_lost_answer
+                or self._lost_answers > MAX_LOST_ANSWER_RESENDS
+                or last_attempt
+            ):
+                raise self._outcome_unknown(exc) from exc
+            return True
+        if self._lost_answer is not None:
+            # CADB0501: a commit or a rollback of this transaction is in progress on the server. That
+            # is the attempt whose answer was lost.
+            if exc.code != codes.TRANSACTION_ALREADY_COMPLETED or last_attempt:
+                raise self._outcome_unknown(exc) from exc
+            return True
+        return False
+
+    def _outcome_unknown(self, last: Error) -> Error:
+        """The ``CADB0509`` for a finalize whose answer was lost and that no later attempt resolved.
+
+        ``last`` ended the loop: a second lost answer, or an answer that cannot say what the lost
+        attempt did, such as an unknown transaction after that attempt finished and the server forgot
+        the transaction.
+        """
+        name = self.name
+        no_answer = f"no answer within {self.timeout:g} s"
+        cause = f"the {name} sent to {self._endpoint} got {no_answer}"
+        if last is not self._lost_answer:
+            again = no_answer if isinstance(last, proto.AnswerTimeout) else str(last)
+            cause += f"; the {name} sent again got: {again}"
+        if name == "COMMIT":
+            # The connection forgets the transaction when commit() raises, so the advice cannot be
+            # to send COMMIT again.
+            advice = (
+                "The transaction can have committed. Check whether its writes applied; do not run "
+                "it again from BEGIN."
+            )
+        else:
+            advice = "The transaction cannot commit: the server rolls back a transaction that stays idle."
+        return error_for_code(
+            codes.TRANSACTION_FINALIZE_UNRESOLVED,
+            f"The outcome of the {name} is not known ({cause}). {advice}",
+        )
 
 
 def retry_base_delay(attempt: int) -> float:

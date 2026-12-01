@@ -27,7 +27,9 @@ def is_retryable(exc: BaseException | None) -> bool:
     already be durable, so a replay could apply it twice. :meth:`Connection.commit` sends that same
     commit again on its own.
 
-    The causes of ``exc`` (``__cause__`` and ``__context__``) are examined too.
+    The causes of ``exc`` (``__cause__`` and ``__context__``) are examined too. The walk stops at a
+    ``CADB0509``: its cause, such as the error that a commit sent again got, does not make a replay
+    safe.
     """
     seen: set[int] = set()
     current = exc

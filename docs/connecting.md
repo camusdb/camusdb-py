@@ -29,7 +29,7 @@ To log a connection string without its password, use `camusdb.redact_connection_
 | `database` | `Database` | required for statements | The database that statements and transactions use. A connection without it can still manage databases. See [A connection without a database](administration.md#a-connection-without-a-database). |
 | `user`, `password` | `User`, `Password` | none | See [Authentication](authentication.md). |
 | `access_token` | `AccessToken` | none | A token that you got elsewhere. See [Authentication](authentication.md). |
-| `timeout` | `Timeout` | `10` | The time limit of each request, in seconds. |
+| `timeout` | `Timeout` | `10` | The time limit of each request, in seconds. `commit()` and `rollback()` wait at least 20 seconds. See [A commit with an unknown outcome](transactions.md#a-commit-with-an-unknown-outcome). |
 | `autocommit` | `Autocommit` | `False` | See [Transactions](transactions.md). |
 | `isolation_level` | `IsolationLevel` | server default | `"Serializable"` or `"ReadCommitted"`. |
 | `read_only` | `TransactionMode=ReadOnly` | server default | Make transactions read-only. |

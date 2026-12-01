@@ -78,7 +78,8 @@ Other errors to expect with the setting on:
 - `CADB0502` from `commit()`: the schema changed after the first schema statement of the transaction.
   The transaction rolls back.
 - `CADB0509` from `commit()`: the server did not confirm the schema change. The driver sends the same
-  commit again before it raises this error.
+  commit again before it raises this error. See
+  [A commit with an unknown outcome](#a-commit-with-an-unknown-outcome).
 
 The first two are `SerializationFailure` errors, and [`run_transaction()`](#retries) runs the
 transaction again after them.
@@ -127,6 +128,41 @@ camusdb.run_transaction(conn, transfer, max_attempts=5)
 
 To write your own retry loop, use `camusdb.is_retryable(exc)`.
 
+## A commit with an unknown outcome
+
+`commit()` and `rollback()` wait at least 20 seconds for the answer, also when `timeout` is smaller.
+During a failover, the server can take up to 15 seconds to decide a commit before it answers (the
+server setting `transaction_finalize_retry_budget_ms`). A `timeout` above 20 seconds applies as it
+is. Statements use `timeout`.
+
+When the driver cannot learn the outcome of a commit, `commit()` raises `OperationalError` with the
+code `CADB0509` (`camusdb.codes.TRANSACTION_FINALIZE_UNRESOLVED`). Before it raises this error, the
+driver sends the same commit again on the same transaction:
+
+- **The server answers `CADB0509`.** The server did not decide the commit yet. The driver sends the
+  commit again up to 10 times. The wait before each one starts at 50 ms and doubles up to 3.2 s.
+- **The answer does not arrive in time.** The server can still commit the transaction, so the driver
+  sends the commit again one time. When the server answers that the first commit still runs
+  (`CADB0501`), the driver waits and sends it again, up to 10 times in total. When the commit sent
+  again also gets no answer, or gets another error, the driver raises `CADB0509`. That other error,
+  such as `CADB0400` "Unknown transaction", is the `__cause__` of the `CADB0509`.
+
+After `CADB0509`, the transaction can have committed:
+
+- Do not run the transaction again from the start. `run_transaction()` does not, and
+  `camusdb.is_retryable()` is false for `CADB0509`, whatever its cause.
+- Check whether the writes of the transaction applied, for example with a read of a row that it
+  wrote.
+- The connection has no open transaction after the error, as after every failed commit.
+
+`rollback()` follows the same rules. A transaction whose rollback has an unknown outcome cannot
+commit: the server rolls back a transaction that stays idle. The rollback that the driver makes on its
+own, when a `with` block raises an error or when you close the connection, is not sent again, and the
+driver drops its error.
+
+Up to version 0.2.6, `commit()` and `rollback()` used `timeout` (10 seconds by default), and an answer
+that did not arrive raised `CADB0000`.
+
 ## Commit timestamp
 
 After a successful commit, `conn.commit_timestamp` holds the commit timestamp of the transaction. It
@@ -148,7 +184,8 @@ The value is `None` in these cases:
 - The server is older than CamusDB 0.18.4.
 
 A statement with autocommit does not report a commit timestamp, and it does not change the value. A
-commit that the driver sends again after `CADB0509` reports the commit that landed.
+commit that the driver sends again, after `CADB0509` or after an answer that did not arrive, reports
+the commit that landed.
 
 `HlcTimestamp` values compare by `l`, then `c`, then `n`, as the server compares them. These rules
 say which commits are in that order:

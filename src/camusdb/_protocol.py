@@ -449,3 +449,17 @@ def connection_lost(endpoint: str, cause: BaseException) -> Error:
         f"{sanitize(cause)}",
         codes.UNKNOWN,
     )
+
+
+class AnswerTimeout(OperationalError):
+    """A request that was sent and got no answer within its timeout.
+
+    It is an :class:`OperationalError` with the code ``CADB0000``, as is every request that was lost
+    after it was sent. A COMMIT or a ROLLBACK uses the class to tell a lost answer from an answer of
+    the server: the server can still finalize the transaction after the driver stopped waiting.
+    """
+
+
+def answer_timeout(endpoint: str) -> AnswerTimeout:
+    """The request to ``endpoint`` was sent and timed out: its outcome is unknown."""
+    return AnswerTimeout(f"the request to {endpoint} timed out", codes.UNKNOWN)

@@ -17,6 +17,7 @@ from ._base import (
     MAX_FINALIZE_ATTEMPTS,
     ConnectionState,
     CursorState,
+    FinalizeRetry,
     Plan,
     StreamPlan,
     finalize_delay,
@@ -113,7 +114,12 @@ class Connection:
         return Cursor(self, row_factory=row_factory or self._state.row_factory)
 
     def commit(self) -> None:
-        """Commit the current transaction. With no transaction, do nothing."""
+        """Commit the current transaction. With no transaction, do nothing.
+
+        The commit waits at least 20 seconds for its answer. When its outcome stays unknown, this
+        raises OperationalError with the code ``CADB0509``: the transaction can have committed, so
+        do not run it again from its start.
+        """
         state = self._state
         state.check_open()
         txn = state.txn
@@ -133,6 +139,11 @@ class Connection:
 
     def rollback(self) -> None:
         """Roll back the current transaction. With no transaction, do nothing."""
+        self._rollback(resend_lost_answer=True)
+
+    def _rollback(self, *, resend_lost_answer: bool) -> None:
+        # A rollback that the driver makes on its own, after an error in a `with` block, sends no
+        # second ROLLBACK after a lost answer. See FinalizeRetry.
         state = self._state
         state.check_open()
         txn = state.txn
@@ -140,7 +151,7 @@ class Connection:
             return
         failed = state.txn_failed
         try:
-            self._finalize(proto.ROLLBACK_TRANSACTION, txn)
+            self._finalize(proto.ROLLBACK_TRANSACTION, txn, resend_lost_answer=resend_lost_answer)
         except Error:
             # The server discarded a failed transaction already; there is nothing left to undo.
             if not failed:
@@ -155,7 +166,7 @@ class Connection:
             return
         try:
             if state.txn is not None and not state.txn_failed:
-                self._finalize(proto.ROLLBACK_TRANSACTION, state.txn)
+                self._finalize(proto.ROLLBACK_TRANSACTION, state.txn, resend_lost_answer=False)
         except Error:
             pass
         finally:
@@ -179,7 +190,7 @@ class Connection:
                     self.commit()
                 else:
                     with suppress(Error):
-                        self.rollback()
+                        self._rollback(resend_lost_answer=False)
         finally:
             self.close()
 
@@ -304,7 +315,7 @@ class Connection:
             yield self
         except BaseException:
             with suppress(Error):
-                self.rollback()
+                self._rollback(resend_lost_answer=False)
             raise
         else:
             self.commit()
@@ -448,23 +459,31 @@ class Connection:
         plan.check_transaction(state.txn)
         return state.txn
 
-    def _finalize(self, path: str, txn: proto.TransactionHandle) -> dict[str, Any]:
+    def _finalize(
+        self, path: str, txn: proto.TransactionHandle, *, resend_lost_answer: bool = True
+    ) -> dict[str, Any]:
+        """Send a COMMIT or ROLLBACK, and send it again on the same transaction while its outcome is
+        not known. See :class:`~camusdb._base.FinalizeRetry` for the rules.
+        """
         body = proto.finalize_body(self._state.database, txn)
-        fallback = "commit failed" if path == proto.COMMIT_TRANSACTION else "rollback failed"
+        retry = FinalizeRetry(
+            path, txn.endpoint, self._state.config.timeout, resend_lost_answer=resend_lost_answer
+        )
         for attempt in range(MAX_FINALIZE_ATTEMPTS + 1):
             try:
                 response = self._transport.post(
-                    path, body, endpoint=txn.endpoint, fallback=fallback
+                    path,
+                    body,
+                    endpoint=txn.endpoint,
+                    fallback=retry.fallback,
+                    timeout=retry.timeout,
                 )
-                proto.expect_ok(response, fallback)
+                proto.expect_ok(response, retry.fallback)
                 return response
-            except DatabaseError as exc:
-                if (
-                    exc.code != codes.TRANSACTION_FINALIZE_UNRESOLVED
-                    or attempt == MAX_FINALIZE_ATTEMPTS
-                ):
+            except Error as exc:
+                if not retry.resend(exc, attempt):
                     raise
-                time.sleep(finalize_delay(attempt))
+            time.sleep(finalize_delay(attempt))
         raise AssertionError("unreachable")
 
     def _run(self, plan: Plan) -> proto.Result:

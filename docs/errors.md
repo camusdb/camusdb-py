@@ -39,3 +39,8 @@ server received the request:
 The driver also uses `CADB0000` for an error that has no other code. The driver does not send the
 request again for either code, and `camusdb.is_retryable(exc)` is false for both. The .NET and
 TypeScript drivers use the two codes in the same way.
+
+`commit()` and `rollback()` are different. When their answer does not arrive in time, the driver
+sends the same commit or rollback again. When the outcome stays unknown, the driver raises
+`CADB0509`, not `CADB0000`. See
+[A commit with an unknown outcome](transactions.md#a-commit-with-an-unknown-outcome).

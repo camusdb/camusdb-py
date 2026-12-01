@@ -17,6 +17,7 @@ from .._base import (
     MAX_FINALIZE_ATTEMPTS,
     ConnectionState,
     CursorState,
+    FinalizeRetry,
     Plan,
     StreamPlan,
     finalize_delay,
@@ -116,6 +117,10 @@ class AsyncConnection:
             state.end_transaction()
 
     async def rollback(self) -> None:
+        await self._rollback(resend_lost_answer=True)
+
+    async def _rollback(self, *, resend_lost_answer: bool) -> None:
+        # See Connection._rollback.
         state = self._state
         state.check_open()
         txn = state.txn
@@ -123,7 +128,9 @@ class AsyncConnection:
             return
         failed = state.txn_failed
         try:
-            await self._finalize(proto.ROLLBACK_TRANSACTION, txn)
+            await self._finalize(
+                proto.ROLLBACK_TRANSACTION, txn, resend_lost_answer=resend_lost_answer
+            )
         except Error:
             if not failed:
                 raise
@@ -136,7 +143,9 @@ class AsyncConnection:
             return
         try:
             if state.txn is not None and not state.txn_failed:
-                await self._finalize(proto.ROLLBACK_TRANSACTION, state.txn)
+                await self._finalize(
+                    proto.ROLLBACK_TRANSACTION, state.txn, resend_lost_answer=False
+                )
         except Error:
             pass
         finally:
@@ -160,7 +169,7 @@ class AsyncConnection:
                     await self.commit()
                 else:
                     with suppress(Error):
-                        await self.rollback()
+                        await self._rollback(resend_lost_answer=False)
         finally:
             await self.close()
 
@@ -267,7 +276,7 @@ class AsyncConnection:
             yield self
         except BaseException:
             with suppress(Error):
-                await self.rollback()
+                await self._rollback(resend_lost_answer=False)
             raise
         else:
             await self.commit()
@@ -399,23 +408,29 @@ class AsyncConnection:
         plan.check_transaction(state.txn)
         return state.txn
 
-    async def _finalize(self, path: str, txn: proto.TransactionHandle) -> dict[str, Any]:
+    async def _finalize(
+        self, path: str, txn: proto.TransactionHandle, *, resend_lost_answer: bool = True
+    ) -> dict[str, Any]:
+        """See :meth:`camusdb.Connection._finalize`."""
         body = proto.finalize_body(self._state.database, txn)
-        fallback = "commit failed" if path == proto.COMMIT_TRANSACTION else "rollback failed"
+        retry = FinalizeRetry(
+            path, txn.endpoint, self._state.config.timeout, resend_lost_answer=resend_lost_answer
+        )
         for attempt in range(MAX_FINALIZE_ATTEMPTS + 1):
             try:
                 response = await self._transport.post(
-                    path, body, endpoint=txn.endpoint, fallback=fallback
+                    path,
+                    body,
+                    endpoint=txn.endpoint,
+                    fallback=retry.fallback,
+                    timeout=retry.timeout,
                 )
-                proto.expect_ok(response, fallback)
+                proto.expect_ok(response, retry.fallback)
                 return response
-            except DatabaseError as exc:
-                if (
-                    exc.code != codes.TRANSACTION_FINALIZE_UNRESOLVED
-                    or attempt == MAX_FINALIZE_ATTEMPTS
-                ):
+            except Error as exc:
+                if not retry.resend(exc, attempt):
                     raise
-                await asyncio.sleep(finalize_delay(attempt))
+            await asyncio.sleep(finalize_delay(attempt))
         raise AssertionError("unreachable")
 
     async def _run(self, plan: Plan) -> proto.Result:

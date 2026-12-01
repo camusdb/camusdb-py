@@ -38,11 +38,13 @@ def translate_transport_error(pool: EndpointPool, endpoint: str, exc: httpx.HTTP
 
     Only a failed connect is ``CADB0001``: the request was not sent, so it is safe to send again.
     Every other failure is ``CADB0000``, because the server can already have executed the request.
-    The .NET and TypeScript drivers use the two codes in the same way.
+    The .NET and TypeScript drivers use the two codes in the same way. A timeout after the request
+    was sent is a :class:`~camusdb._protocol.AnswerTimeout`, so that a COMMIT or a ROLLBACK can tell
+    it from an answer of the server.
     """
     if isinstance(exc, httpx.TimeoutException) and not isinstance(exc, httpx.ConnectTimeout):
         # The server may still be working on the request, so the endpoint is not marked.
-        return OperationalError(f"the request to {endpoint} timed out", codes.UNKNOWN)
+        return proto.answer_timeout(endpoint)
     if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
         pool.mark_unreachable(endpoint)
         return proto.unreachable(endpoint, exc)
