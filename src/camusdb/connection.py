@@ -766,7 +766,8 @@ def run_transaction(
 
     A conflict aborts the whole transaction, so ``func`` must do all of its reads and writes again on
     each attempt; it must not keep state from an earlier attempt. Any other error is raised at once.
-    The back-off between attempts is min(20 ms x 2^attempt, 400 ms), with 25% jitter.
+    The back-off before retry n is min(20 ms x 2^(n - 1), 400 ms), with 25% jitter: the first retry
+    waits 20 ms, the second 40 ms, and the fifth 320 ms.
     """
     if max_attempts < 1:
         raise ValueError("max_attempts must be at least 1")

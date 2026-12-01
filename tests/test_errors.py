@@ -3,6 +3,7 @@ import pytest
 import camusdb
 from camusdb import _protocol as proto
 from camusdb import codes
+from camusdb._base import retry_base_delay, retry_delay
 from camusdb._protocol import parse_response, sanitize
 from camusdb.errors import error_for_code
 
@@ -78,6 +79,16 @@ def test_is_retryable():
             raise RuntimeError("wrapped") from inner
     except RuntimeError as outer:
         assert camusdb.is_retryable(outer)
+
+
+@pytest.mark.parametrize(
+    ("attempt", "seconds"),
+    [(1, 0.02), (2, 0.04), (5, 0.32), (6, 0.4), (2000, 0.4)],
+)
+def test_the_retry_back_off_starts_at_the_documented_20_ms(attempt, seconds):
+    # The same schedule as the .NET and the TypeScript drivers: min(20 ms x 2^(attempt - 1), 400 ms).
+    assert retry_base_delay(attempt) == pytest.approx(seconds)
+    assert seconds * 0.75 <= retry_delay(attempt) <= seconds * 1.25
 
 
 @pytest.mark.parametrize(

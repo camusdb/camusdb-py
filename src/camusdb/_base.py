@@ -24,9 +24,19 @@ def finalize_delay(attempt: int) -> float:
     return 0.05 * (1 << min(attempt, 6))
 
 
+def retry_base_delay(attempt: int) -> float:
+    """The wait before retry number ``attempt`` (1 for the first retry), before jitter, in seconds.
+
+    min(20 ms x 2^(attempt - 1), 400 ms): the first retry waits 20 ms, the fifth 320 ms. The .NET and
+    the TypeScript drivers use the same schedule.
+    """
+    # 20 ms x 2^5 is past the cap. The bound also keeps a large attempt number out of float overflow.
+    return min(0.02 * (1 << min(max(attempt - 1, 0), 5)), 0.4)
+
+
 def retry_delay(attempt: int) -> float:
-    """min(20 ms x 2^attempt, 400 ms), with 25% jitter: the back-off between transaction replays."""
-    base = min(0.02 * (1 << attempt), 0.4)
+    """The back-off before transaction replay number ``attempt``: retry_base_delay with 25% jitter."""
+    base = retry_base_delay(attempt)
     return max(0.001, base + base * 0.25 * (2 * random.random() - 1))
 
 

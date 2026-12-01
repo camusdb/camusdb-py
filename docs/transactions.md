@@ -121,6 +121,8 @@ camusdb.run_transaction(conn, transfer, max_attempts=5)
 
 - The function must do all of its work again on each attempt.
 - An error that is not a conflict stops the retries at once.
+- Before each retry, the function waits. The first retry waits 20 ms. The wait doubles up to
+  400 ms, with 25% random jitter. Before 0.2.6, the first retry waited 40 ms.
 - With autocommit off, call `run_transaction()` when no transaction is open.
 
 To write your own retry loop, use `camusdb.is_retryable(exc)`.
