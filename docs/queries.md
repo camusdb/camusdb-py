@@ -145,7 +145,11 @@ cur.fetchall()
 ```
 
 - `cur.description` gives the name and the type of each column.
-- `cur.rowcount` is the number of rows that a query returned or that a write changed.
+- `cur.rowcount` is the number of rows that a query returned or that a write changed. For
+  `CREATE TABLE ... AS SELECT`, it is the number of rows that the statement copied. For other DDL
+  statements, it is 0. With a server that sends no count for DDL, it is -1.
+- `cur.warning` is the warning that the server sent with the last statement, or `None`. See
+  [Warnings](#warnings).
 
 To get a generated key, add `RETURNING` to the write. `cur.lastrowid` is always `None`.
 
@@ -157,6 +161,26 @@ too.
     "INSERT INTO robots (id, name) VALUES (GEN_ID(), @name) RETURNING id", {"name": "R2-D2"}
 ).fetchone()
 ```
+
+## Warnings
+
+The server can send a warning with a statement that succeeded. Today it does this for a time-travel
+copy that copies no rows, because the history at that snapshot can be reclaimed already:
+
+- `INSERT ... SELECT ... AS OF SYSTEM TIME`
+- `CREATE TABLE ... AS SELECT ... AS OF SYSTEM TIME`
+
+The driver does not raise an exception for a warning. Read it in `cur.warning`:
+
+```python
+cur = conn.execute("INSERT INTO robots_old SELECT * FROM robots AS OF SYSTEM TIME '-2h'")
+if cur.warning:
+    log.warning("copy: %s", cur.warning)
+```
+
+- A write and a DDL statement set `cur.warning`. A query, a streamed result and a failed statement
+  set it to `None`.
+- After `executemany()`, `cur.warning` is the last warning that one of the statements sent.
 
 ## Rows
 

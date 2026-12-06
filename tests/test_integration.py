@@ -236,10 +236,38 @@ def test_an_admin_connection_needs_no_database(endpoint, database):
             assert branch in [b.database for b in admin.show_branches(database)]
             assert database in [b.database for b in admin.show_ancestors(branch)]
             with pytest.raises(camusdb.ProgrammingError, match=r"a database is required$"):
-                admin.execute("SELECT 1")
+                admin.cursor().insert("robots", {"name": "T-800"})
             admin.drop_database(other)
         finally:
             admin.drop_database(branch)
+
+
+@pytest.mark.parametrize("autocommit", [False, True])
+def test_a_connection_without_a_database_runs_server_level_statements(
+    endpoint, database, table, autocommit
+):
+    with camusdb.connect(endpoint=endpoint, autocommit=autocommit) as conn:
+        rows = conn.execute("SHOW DATABASES").fetchall()
+        assert any(database in row for row in rows)
+        assert not conn.in_transaction
+
+        # The server, not the driver, refuses a table read with no database.
+        with pytest.raises(camusdb.ProgrammingError) as info:
+            conn.execute(f"SELECT * FROM {table}")
+        assert info.value.code == codes.INVALID_INPUT
+
+
+def test_create_table_as_select_reports_the_copied_rows(conn, table):
+    conn.autocommit = True
+    for name in ("a", "b", "c"):
+        conn.execute(f"INSERT INTO {table} (id, name) VALUES (GEN_ID(), @name)", {"name": name})
+    copy = f"{table}_copy"
+    cur = conn.execute(f"CREATE TABLE {copy} AS SELECT id, name FROM {table}")
+    try:
+        assert cur.rowcount == 3
+        assert cur.warning is None
+    finally:
+        conn.execute(f"DROP TABLE {copy}")
 
 
 def test_create_database_if_not_exists_is_idempotent(conn):

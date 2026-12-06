@@ -14,9 +14,14 @@ The driver logs in one time and gets a token. Each statement then sends the toke
 
 - All the connections of the process with the same user and password share one token. This matters,
   because the server permits only 20 logins for each user each minute.
-- The driver gets a new token before the old one expires. At 80% of the token lifetime, the driver
-  continues to send the old token, and it logs in again in the background. A statement waits for a
-  login only when there is no token, or when the token reached 95% of its lifetime.
+- The driver gets a new token before the old one expires. At 80% of the token lifetime, a timer in
+  the driver logs in again in the background, also when no statement arrives then. Statements
+  continue to send the old token, and they do not wait. A statement waits for a login only when
+  there is no token, or when the token reached 95% of its lifetime.
+- The timer renews a token only if a statement used it. If no statement uses a token before its
+  renewal point, the driver lets it expire, and the next statement waits for a login. Thus a process
+  does not keep logging in for a database that it stopped using. With the server default lifetime
+  of 15 minutes, a gap of up to about 14 minutes between statements never makes a statement wait.
 - If a background login fails, the driver tries again 5 seconds later at the earliest.
 - If the server refuses a login because it is busy (`CADB0518`), the driver sends the login again, up
   to three times, after a short random wait.

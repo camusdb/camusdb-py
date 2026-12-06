@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import time
+import weakref
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Any
 
 import httpx
@@ -29,8 +30,14 @@ class AsyncTransport:
         self._login_lock = asyncio.Lock()
         # The background renewals in flight. The loop keeps only a weak reference to a task.
         self._renewals: set[asyncio.Task[None]] = set()
+        self._closed = False
+        # The event loop of the last statement. The renewal timer hands its login to this loop.
+        self._loop: asyncio.AbstractEventLoop | None = None
+        # The token store calls the renewal timer back through this weak reference.
+        self._ref = weakref.ref(self)
 
     async def aclose(self) -> None:
+        self._closed = True
         renewals = list(self._renewals)
         for task in renewals:
             task.cancel()
@@ -150,16 +157,35 @@ class AsyncTransport:
             return auth.access_token
         if not auth.can_login:
             return None
+        self._loop = asyncio.get_running_loop()
         cached = auth.cached()
         if cached is not None and cached.usable:
+            auth.mark_used(self._ref)
             if not cached.fresh:
                 self._start_renewal(cached)
             return cached.value
         async with self._login_lock:
             cached = auth.cached()
             if cached is not None and cached.usable:
+                auth.mark_used(self._ref)
                 return cached.value
             return await self.login(auth.user or "", auth.password, endpoint=endpoint)
+
+    def renew_on_timer(self, key: tuple[object, ...], stale: Token) -> None:
+        """Replace ``stale`` for the renewal timer of the token store.
+
+        It runs in the timer thread, so it gives the renewal to the event loop of the connection.
+        """
+        loop = self._loop
+        if self._closed or loop is None:
+            return
+        # RuntimeError: the loop is closed. A statement on another loop starts the renewal itself.
+        with suppress(RuntimeError):
+            loop.call_soon_threadsafe(self._renew_on_loop, key, stale)
+
+    def _renew_on_loop(self, key: tuple[object, ...], stale: Token) -> None:
+        if not self._closed and self.auth.key == key:
+            self._start_renewal(stale)
 
     def _start_renewal(self, stale: Token) -> None:
         """Start one login in a background task to replace ``stale``, which is still sent."""
@@ -182,13 +208,20 @@ class AsyncTransport:
                 current = auth.cached()
                 if current is None or current.value != stale.value or not auth.can_login:
                     return
-                await self.login(auth.user or "", auth.password)
+                # No statement waits for this login, so the new token is not marked as used.
+                await self._login(auth.user or "", auth.password)
         except Exception:
             failed = True
         finally:
             self.auth.end_renewal(key, failed)
 
     async def login(self, user: str, password: str, *, endpoint: str | None = None) -> str:
+        """Log in for a caller that uses the token: a statement or ``AsyncConnection.login()``."""
+        value = await self._login(user, password, endpoint=endpoint)
+        self.auth.mark_used(self._ref)
+        return value
+
+    async def _login(self, user: str, password: str, *, endpoint: str | None = None) -> str:
         target = endpoint or self.pool.next()
         attempt = 0
         while True:

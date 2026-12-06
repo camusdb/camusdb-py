@@ -30,18 +30,40 @@ with camusdb.connect(endpoint="http://localhost:5095", autocommit=True) as admin
 ```
 
 On such a connection, `ping()`, `node_stats()` and `backups` also work. `conn.database` is an empty
-string. These calls raise `ProgrammingError` `a database is required` (code `CADB0400`) before the
-driver sends anything:
+string.
 
-- a statement (`execute`, `executemany`, `stream`, `insert`),
+A SQL statement (`execute`, `executemany`, `stream`) goes to the server with an empty database. The
+server decides what to do with it:
+
+- It runs a statement that needs no database, such as `SHOW DATABASES`, `CREATE DATABASE`,
+  `SHOW USERS`, `GRANT` and `SET CLUSTER SETTING`.
+- It refuses a statement that reads or writes a table with `CADB0400` `DatabaseName is required`.
+
+```python
+with camusdb.connect(endpoint="http://localhost:5095") as admin:
+    admin.execute("CREATE DATABASE shop")
+    admin.execute("GRANT SELECT ON shop.* TO app")
+    print(admin.execute("SHOW DATABASES").fetchall())
+```
+
+A transaction belongs to a database. Thus a connection without a database begins no implicit
+transaction, also when `autocommit` is off. Each statement then runs on its own, and `commit()` has
+nothing to commit.
+
+These calls always need a database. They raise `ProgrammingError` `a database is required` (code
+`CADB0400`) before the driver sends anything:
+
+- `insert()`,
 - `transaction()`,
 - `create_database()`, `drop_database()`, `show_branches()` and `show_ancestors()` with no name, and
   `create_branch()` with no `source`.
 
-Set `conn.database = "name"` to use a database. After that, the statements work.
+Set `conn.database = "name"` to use a database.
 
 Up to 0.2.4, `connect()` raised `a database is required` without `database`. Admin code had to name
-some database, which the admin calls did not use.
+some database, which the admin calls did not use. From 0.2.5 to 0.2.7, each SQL statement raised the
+same error before the driver sent it, so a connection without a database could not run
+`SHOW DATABASES`.
 
 ## Node statistics
 

@@ -5,11 +5,17 @@ each minute. Thus the token is cached for each (deployment, user, password), and
 with the same credentials uses it.
 
 Renewal: at 80% of its lifetime the token is still sent, and one login in the background replaces
-it, so a statement does not wait for a login that it does not need yet. A statement waits for a
-login only when there is no token, or when the token reached 95% of its lifetime before a renewal
-succeeded. A token that reaches 95% is never sent, because the server can expire it while the
-request travels. After a background renewal fails, the next one starts 5 seconds later at the
-earliest.
+it, so a statement does not wait for a login that it does not need yet. A timer starts that login
+at the renewal point, also when no statement arrives then. A statement that finds the token past
+its renewal point also starts it, in case the timer is late. A statement waits for a login only
+when there is no token, or when the token reached 95% of its lifetime before a renewal succeeded. A
+token that reaches 95% is never sent, because the server can expire it while the request travels.
+After a background renewal fails, the next one starts 5 seconds later at the earliest.
+
+Idle credentials: the timer renews a token only if a statement used it. When no statement uses a
+token before its renewal point, the token expires, so a process does not keep logging in for a
+database that it stopped using. With the server default of 15 minutes, a gap of up to about 14
+minutes between statements never makes a statement wait for a login.
 
 Busy server: the server refuses a login with CADB0518 when all its key-derivation slots are in use.
 The driver sends that login again, up to three times, after a short random wait.
@@ -24,7 +30,10 @@ import random
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
+from typing import Protocol
 
 from . import codes
 from ._config import Config
@@ -91,6 +100,17 @@ class Token:
         """The token can still be sent, while a renewal is not available."""
         return self.age_fraction() < EXPIRE_AT
 
+    def renewal_due(self) -> float:
+        """The seconds until the renewal point of the token. Zero or less when it is past."""
+        return self.issued + self.lifetime * RENEW_AT - time.monotonic()
+
+
+class Renewer(Protocol):
+    """A transport through which the renewal timer logs in: the sync or the asyncio transport."""
+
+    def renew_on_timer(self, key: tuple[object, ...], stale: Token) -> None:
+        """Replace ``stale``, the token of ``key``, in the background. It runs in the timer thread."""
+
 
 class _TokenStore:
     def __init__(self) -> None:
@@ -101,13 +121,26 @@ class _TokenStore:
         self._renewing: set[tuple[object, ...]] = set()
         # For each key, the time.monotonic() before which no background renewal starts.
         self._renewal_retry_after: dict[tuple[object, ...], float] = {}
+        # The keys whose token a statement used after its login. The timer renews only these.
+        self._used: set[tuple[object, ...]] = set()
+        # For each key, a weak reference to the last transport that used its token. The timer logs in
+        # through it. A weak reference does not keep a dropped connection alive.
+        self._renewers: dict[tuple[object, ...], Callable[[], Renewer | None]] = {}
+        # For each key, the timer that fires at the renewal point of its token, or after the retry
+        # delay when a renewal failed.
+        self._timers: dict[tuple[object, ...], threading.Timer] = {}
         self._lock = threading.Lock()
 
     def clear(self) -> None:
         with self._lock:
+            for timer in self._timers.values():
+                timer.cancel()
+            self._timers.clear()
             self._tokens.clear()
             self._renewing.clear()
             self._renewal_retry_after.clear()
+            self._used.clear()
+            self._renewers.clear()
 
     def get(self, key: tuple[object, ...]) -> Token | None:
         with self._lock:
@@ -120,6 +153,9 @@ class _TokenStore:
         with self._lock:
             self._tokens[key] = token
             self._tokens.move_to_end(key)
+            # The new token served no statement yet. A caller that waited for this login marks it.
+            self._used.discard(key)
+            self._schedule(key, token.renewal_due())
             while len(self._tokens) > MAX_CACHED_CREDENTIALS:
                 oldest, _ = self._tokens.popitem(last=False)
                 self._forget(oldest)
@@ -131,6 +167,14 @@ class _TokenStore:
             current = self._tokens.get(key)
             if current is not None and (value is None or current.value == value):
                 del self._tokens[key]
+                self._forget(key)
+
+    def mark_used(self, key: tuple[object, ...], renewer: Callable[[], Renewer | None]) -> None:
+        """Record that a statement sent the token of ``key`` through ``renewer``."""
+        with self._lock:
+            if key in self._tokens:
+                self._used.add(key)
+                self._renewers[key] = renewer
 
     def login_lock(self, key: tuple[object, ...]) -> threading.Lock:
         with self._lock:
@@ -143,6 +187,11 @@ class _TokenStore:
     def _forget(self, key: tuple[object, ...]) -> None:
         # The renewal state of a key without a token. A renewal in flight ends by itself.
         self._renewal_retry_after.pop(key, None)
+        self._used.discard(key)
+        self._renewers.pop(key, None)
+        timer = self._timers.pop(key, None)
+        if timer is not None:
+            timer.cancel()
 
     def _prune_locks(self) -> None:
         # A lock is dropped only when its key has no token and nobody holds it. A thread that took
@@ -169,8 +218,60 @@ class _TokenStore:
             self._renewing.discard(key)
             if failed:
                 self._renewal_retry_after[key] = time.monotonic() + RENEWAL_RETRY_DELAY
+                # The old token is still valid. The timer, or a later statement, tries again.
+                if key in self._tokens:
+                    self._schedule(key, RENEWAL_RETRY_DELAY)
             else:
                 self._renewal_retry_after.pop(key, None)
+
+    # --- The renewal timer ------------------------------------------------------------------------
+
+    def _schedule(self, key: tuple[object, ...], delay: float) -> None:
+        """Set the timer of ``key`` to fire once after ``delay`` seconds. Call it under the lock."""
+        old = self._timers.pop(key, None)
+        if old is not None:
+            old.cancel()
+        timer = threading.Timer(max(delay, 0.0), self._on_timer, args=(key,))
+        timer.name = "camusdb-token-timer"
+        timer.daemon = True
+        try:
+            timer.start()
+        except RuntimeError:
+            # No new thread, for example at interpreter shutdown. A statement still starts the renewal.
+            return
+        self._timers[key] = timer
+
+    def _on_timer(self, key: tuple[object, ...]) -> None:
+        """Start the background renewal of the token of ``key``. It runs in the timer thread.
+
+        It does nothing in these cases:
+
+        * The key has no token: a logout or a rejected token discarded it.
+        * The token can no longer be sent. The next statement logs in itself.
+        * No statement used the token after its login. The token is left to expire.
+        * A renewal is in flight. On a failure, that renewal sets the timer again.
+        * No open connection used the token.
+        """
+        with self._lock:
+            if self._timers.get(key) is not threading.current_thread():
+                return  # A later schedule or a cancel replaced this timer.
+            del self._timers[key]
+            token = self._tokens.get(key)
+            if token is None or key not in self._used or not token.usable:
+                return
+            if key in self._renewing:
+                return
+            wait = self._renewal_retry_after.get(key, 0.0) - time.monotonic()
+            if wait > 0:
+                self._schedule(key, wait)
+                return
+            ref = self._renewers.get(key)
+        renewer = ref() if ref is not None else None
+        if renewer is None:
+            return
+        # The token is still valid: on a failure, a statement past the renewal point starts the renewal.
+        with suppress(Exception):
+            renewer.renew_on_timer(key, token)
 
 
 TOKENS = _TokenStore()
@@ -193,6 +294,11 @@ class AuthState:
         self._password = password
         digest = password_digest(password) if password is not None else None
         self._key = (self._endpoints, user, digest)
+
+    @property
+    def key(self) -> tuple[object, ...]:
+        """The key of these credentials in the token store."""
+        return self._key
 
     @property
     def can_login(self) -> bool:
@@ -219,6 +325,10 @@ class AuthState:
 
     def discard(self, value: str | None = None) -> None:
         TOKENS.discard(self._key, value)
+
+    def mark_used(self, renewer: Callable[[], Renewer | None]) -> None:
+        """Record that a statement sends the cached token. The renewal timer renews only such a token."""
+        TOKENS.mark_used(self._key, renewer)
 
     def login_lock(self) -> threading.Lock:
         return TOKENS.login_lock(self._key)

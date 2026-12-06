@@ -2,8 +2,12 @@
 
 connect() used to refuse it with "a database is required", so admin code that only creates, branches
 or drops databases by name had to name some other database that the call never used. Now the
-connection opens, the admin calls work, and a call that runs against one database raises the same
-error before anything is sent.
+connection opens and the admin calls work.
+
+A SQL statement goes with an empty database, and the server decides: it runs SHOW DATABASES, CREATE
+DATABASE, GRANT and the other statements that need no database, and it refuses a table read with
+CADB0400. 0.2.5 to 0.2.7 refused every statement before it sent it, as .NET 0.19.6 did. A call that
+always runs against one database still raises "a database is required" before anything is sent.
 """
 
 import json
@@ -38,6 +42,9 @@ class FakeServer:
                     "rows": rows,
                 },
             )
+        if request.url.path == "/execute-sql-query-stream":
+            lines = [{"status": "ok", "columns": [{"name": "x", "type": 2}]}, {"status": "ok"}]
+            return httpx.Response(200, content="\n".join(json.dumps(line) for line in lines))
         if request.url.path == "/execute-sql-non-query":
             return httpx.Response(200, json={"status": "ok", "rows": 1})
         if request.url.path == "/start-transaction":
@@ -116,12 +123,64 @@ def test_admin_calls_by_name_work_without_a_database(server, connect):
     ]
 
 
+STATEMENTS = {
+    "query": (lambda conn: conn.execute("SELECT * FROM quests"), "/execute-sql-query"),
+    "write": (lambda conn: conn.execute("UPDATE quests SET done = true"), "/execute-sql-non-query"),
+    "ddl": (
+        lambda conn: conn.execute("CREATE TABLE quests (id OID PRIMARY KEY)"),
+        "/execute-sql-ddl",
+    ),
+    "executemany": (
+        lambda conn: conn.cursor().executemany("UPDATE quests SET a = @a", [{"a": 1}]),
+        "/execute-sql-non-query",
+    ),
+    "stream": (
+        lambda conn: list(conn.cursor().stream("SELECT * FROM quests")),
+        "/execute-sql-query-stream",
+    ),
+}
+
+
+@pytest.mark.parametrize("autocommit", [False, True])
+@pytest.mark.parametrize("statement", sorted(STATEMENTS))
+def test_a_statement_goes_with_an_empty_database(server, connect, statement, autocommit):
+    run, path = STATEMENTS[statement]
+    conn = connect(autocommit=autocommit)
+
+    run(conn)
+
+    # A transaction belongs to a database, so the PEP 249 mode begins none here.
+    assert [request_path for request_path, _ in server.requests] == [path]
+    body = server.requests[0][1]
+    assert body["databaseName"] == ""
+    assert "txnIdPT" not in body
+    assert not conn.in_transaction
+    conn.commit()  # Nothing to commit.
+    assert len(server.requests) == 1
+
+
+SERVER_STATEMENTS = [
+    ("SHOW DATABASES", "/execute-sql-query"),
+    ("CREATE DATABASE shop", "/execute-sql-non-query"),
+    ("SHOW USERS", "/execute-sql-query"),
+    ("GRANT SELECT ON shop.* TO app", "/execute-sql-non-query"),
+    ("SET CLUSTER SETTING sql.defaults.statement_timeout = '30s'", "/execute-sql-non-query"),
+]
+
+
+@pytest.mark.parametrize("autocommit", [False, True])
+def test_server_level_statements_run_without_a_database(server, connect, autocommit):
+    conn = connect(autocommit=autocommit)
+
+    for sql, _ in SERVER_STATEMENTS:
+        conn.execute(sql)
+
+    assert [(path, body["sql"], body["databaseName"]) for path, body in server.requests] == [
+        (path, sql, "") for sql, path in SERVER_STATEMENTS
+    ]
+
+
 CALLS = {
-    "query": lambda conn: conn.execute("SELECT * FROM quests"),
-    "write": lambda conn: conn.execute("UPDATE quests SET done = true"),
-    "ddl": lambda conn: conn.execute("CREATE TABLE quests (id OID PRIMARY KEY)"),
-    "executemany": lambda conn: conn.cursor().executemany("UPDATE quests SET a = @a", [{"a": 1}]),
-    "stream": lambda conn: list(conn.cursor().stream("SELECT * FROM quests")),
     "insert": lambda conn: conn.cursor().insert("quests", {"id": 1}),
     "transaction": lambda conn: conn.transaction().__enter__(),
     "create_database with no name": lambda conn: conn.create_database(),
@@ -170,18 +229,25 @@ async def test_async(server):
         assert len(await conn.show_branches("questline")) == 1
         await conn.drop_database("x")
 
-        for statement in ("SELECT * FROM quests", "UPDATE quests SET done = true"):
-            with pytest.raises(camusdb.ProgrammingError, match=r"a database is required$"):
-                await conn.execute(statement)
         for admin in (conn.create_database, conn.drop_database, conn.show_branches):
             with pytest.raises(camusdb.ProgrammingError, match=r"a database is required$"):
                 await admin()
+        with pytest.raises(camusdb.ProgrammingError, match=r"a database is required$"):
+            await conn.cursor().insert("quests", {"id": 1})
 
-        assert [path for path, _ in server.requests] == [
-            "/execute-sql-non-query",
-            "/create-db",
-            "/execute-sql-query",
-            "/drop-db",
+        await conn.execute("SHOW DATABASES")
+        await conn.execute("CREATE DATABASE shop")
+        rows = [row async for row in conn.cursor().stream("SELECT * FROM quests")]
+        assert rows == []
+
+        assert [(path, body.get("databaseName")) for path, body in server.requests] == [
+            ("/execute-sql-non-query", "questline"),
+            ("/create-db", "x"),
+            ("/execute-sql-query", "questline"),
+            ("/drop-db", "x"),
+            ("/execute-sql-query", ""),
+            ("/execute-sql-non-query", ""),
+            ("/execute-sql-query-stream", ""),
         ]
 
         conn.database = "questline"

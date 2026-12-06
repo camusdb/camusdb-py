@@ -116,6 +116,129 @@ def test_ddl_goes_to_its_route_and_opens_no_transaction(server, connect):
     assert not conn.in_transaction
 
 
+def test_create_table_as_select_reports_the_copied_rows(server, connect):
+    server.handlers["/execute-sql-ddl"] = lambda body, req: {"status": "ok", "rows": 6}
+    conn = connect(autocommit=True)
+    cur = conn.execute("CREATE TABLE robots_copy AS SELECT * FROM robots")
+    assert cur.rowcount == 6
+    assert cur.description is None
+
+    # Other DDL reports 0. A server older than the count sends none, and the count is not known.
+    server.handlers["/execute-sql-ddl"] = lambda body, req: {"status": "ok", "rows": 0}
+    assert conn.execute("CREATE INDEX i ON robots (name)").rowcount == 0
+    server.handlers["/execute-sql-ddl"] = lambda body, req: {"status": "ok"}
+    assert conn.execute("CREATE INDEX j ON robots (year)").rowcount == -1
+
+
+def test_a_malformed_ddl_count_is_an_interface_error(server, connect):
+    server.handlers["/execute-sql-ddl"] = lambda body, req: {"status": "ok", "rows": "many"}
+    conn = connect(autocommit=True)
+    with pytest.raises(camusdb.InterfaceError, match="malformed"):
+        conn.execute("CREATE TABLE robots_copy AS SELECT * FROM robots")
+
+
+_HISTORY_WARNING = "the AS OF SYSTEM TIME snapshot copied no rows; its history can be reclaimed"
+
+
+@pytest.mark.parametrize(
+    ("path", "sql"),
+    [
+        ("/execute-sql-non-query", "INSERT INTO b SELECT * FROM a AS OF SYSTEM TIME '-1h'"),
+        ("/execute-sql-ddl", "CREATE TABLE b AS SELECT * FROM a AS OF SYSTEM TIME '-1h'"),
+    ],
+)
+def test_the_warning_of_a_statement_that_succeeded_is_kept(server, connect, path, sql):
+    server.handlers[path] = lambda body, req: {
+        "status": "ok",
+        "rows": 0,
+        "warning": _HISTORY_WARNING,
+    }
+    conn = connect(autocommit=True)
+    cur = conn.cursor()
+    assert cur.warning is None
+
+    cur.execute(sql)
+    assert cur.warning == _HISTORY_WARNING
+    assert cur.rowcount == 0
+
+    # A query clears it.
+    cur.execute("SELECT 1")
+    assert cur.warning is None
+
+
+@pytest.mark.parametrize("warning", [None, "", 42, ["x"]])
+def test_no_warning_or_a_malformed_one_is_none(server, connect, warning):
+    server.handlers["/execute-sql-non-query"] = lambda body, req: {
+        "status": "ok",
+        "rows": 1,
+        "warning": warning,
+    }
+    conn = connect(autocommit=True)
+    assert conn.execute("UPDATE t SET x = 1").warning is None
+
+
+def test_a_warning_is_cleaned_like_an_error_message(server, connect):
+    server.handlers["/execute-sql-non-query"] = lambda body, req: {
+        "status": "ok",
+        "rows": 0,
+        "warning": "copied\x1b[2J no rows",
+    }
+    conn = connect(autocommit=True)
+    assert "\x1b" not in conn.execute("UPDATE t SET x = 1").warning
+
+
+def test_a_failed_statement_clears_the_warning(server, connect):
+    conn = connect(autocommit=True)
+    cur = conn.cursor()
+    server.handlers["/execute-sql-non-query"] = lambda body, req: {
+        "status": "ok",
+        "rows": 0,
+        "warning": _HISTORY_WARNING,
+    }
+    cur.execute("UPDATE t SET x = 1")
+    server.handlers["/execute-sql-non-query"] = lambda body, req: failure("CADB0405")
+    with pytest.raises(camusdb.Error):
+        cur.execute("UPDATE t SET x = 1")
+    assert cur.warning is None
+
+
+def test_executemany_keeps_the_last_warning(server, connect):
+    replies = iter(
+        [
+            {"status": "ok", "rows": 0, "warning": "first"},
+            {"status": "ok", "rows": 0, "warning": "second"},
+            {"status": "ok", "rows": 2},
+        ]
+    )
+    server.handlers["/execute-sql-non-query"] = lambda body, req: next(replies)
+    conn = connect(autocommit=True)
+    cur = conn.cursor().executemany("UPDATE t SET x = @x", [{"x": 1}, {"x": 2}, {"x": 3}])
+    assert cur.warning == "second"
+    assert cur.rowcount == 2
+
+
+@pytest.mark.anyio
+async def test_async_ddl_count_and_warning(server):
+    import camusdb.aio
+
+    server.handlers["/execute-sql-ddl"] = lambda body, req: {
+        "status": "ok",
+        "rows": 6,
+        "warning": _HISTORY_WARNING,
+    }
+    conn = await camusdb.aio.connect(
+        endpoint="http://localhost:9120", database="test", autocommit=True
+    )
+    conn._transport._client = httpx.AsyncClient(transport=httpx.MockTransport(server))
+    try:
+        cur = await conn.execute("CREATE TABLE b AS SELECT * FROM a AS OF SYSTEM TIME '-1h'")
+        assert (cur.rowcount, cur.warning) == (6, _HISTORY_WARNING)
+        await cur.executemany("UPDATE t SET x = @x", [{"x": 1}])
+        assert (cur.rowcount, cur.warning) == (3, None)
+    finally:
+        await conn.close()
+
+
 def test_truncate_is_refused_in_a_transaction(server, connect):
     conn = connect()
     conn.execute("SELECT 1")
@@ -501,17 +624,129 @@ class TestAuthentication:
     def setup_method(self):
         TOKENS.clear()
 
+    def teardown_method(self):
+        TOKENS.clear()
+
     @staticmethod
     def _age_token(conn, value, fraction, lifetime=100.0):
-        """Cache ``value`` for the credentials of ``conn`` as a token at ``fraction`` of its life."""
+        """Cache ``value`` for the credentials of ``conn`` as a token at ``fraction`` of its life.
+
+        The token gets no renewal timer, so only a statement starts its renewal. A timer for a token
+        that is past its renewal point fires at once, and it would race with the statement.
+        """
         auth = conn._transport.auth
         TOKENS.put(auth._key, Token(value, time.monotonic() - fraction * lifetime, lifetime))
+        TOKENS._timers.pop(auth._key).cancel()
 
     @staticmethod
     def _wait_for_renewals():
         for thread in threading.enumerate():
             if thread.name == "camusdb-token-renewal":
                 thread.join(5)
+
+    @staticmethod
+    def _wait_until(condition, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while not condition():
+            assert time.monotonic() < deadline, "timed out"
+            time.sleep(0.01)
+
+    @staticmethod
+    def _short_logins(server, monkeypatch, replies=()):
+        """Logins with a 1-second token that the timer renews after 0.2 seconds.
+
+        ``replies`` gives the reply of each login in turn. None, or no reply left, gives the next token.
+        """
+        monkeypatch.setattr(camusdb._auth, "RENEW_AT", 0.2)
+        tokens = iter(["tok-1", "tok-2", "tok-3"])
+        replies = iter(replies)
+
+        def login(body, req):
+            reply = next(replies, None)
+            if reply is not None:
+                return reply
+            return {"status": "ok", "token": next(tokens), "expiresInSeconds": 1}
+
+        server.handlers["/login"] = login
+
+    def test_the_timer_renews_a_used_token_when_no_statement_arrives(
+        self, server, connect, monkeypatch
+    ):
+        self._short_logins(server, monkeypatch)
+        conn = connect(
+            endpoint="http://localhost:9111", user="app", password="secret", autocommit=True
+        )
+
+        conn.execute("SELECT 1")
+        self._wait_until(lambda: conn.access_token == "tok-2")
+
+        assert server.paths() == ["/login", "/execute-sql-query", "/login"]
+        assert server.requests[2][2].get("authorization") is None
+        # No statement used tok-2. Its timer fires 0.2 seconds after its login and lets it expire.
+        time.sleep(0.4)
+        assert server.paths().count("/login") == 2
+
+    def test_a_token_that_no_statement_used_is_not_renewed(self, server, connect, monkeypatch):
+        self._short_logins(server, monkeypatch)
+        conn = connect(
+            endpoint="http://localhost:9112", user="app", password="secret", autocommit=True
+        )
+
+        conn._transport.auth.store("tok-0", 1.0)
+        time.sleep(0.4)
+
+        assert server.paths() == []
+
+    def test_a_closed_connection_does_not_renew_on_the_timer(self, server, connect, monkeypatch):
+        self._short_logins(server, monkeypatch)
+        conn = connect(
+            endpoint="http://localhost:9113", user="app", password="secret", autocommit=True
+        )
+
+        conn.execute("SELECT 1")
+        conn.close()
+        time.sleep(0.4)
+
+        assert server.paths() == ["/login", "/execute-sql-query"]
+
+    def test_a_failed_timer_renewal_is_tried_again(self, server, connect, monkeypatch):
+        monkeypatch.setattr(camusdb._auth, "RENEWAL_RETRY_DELAY", 0.1)
+        replies = [None, failure("CADB0516", status=401)]
+        self._short_logins(server, monkeypatch, replies)
+        conn = connect(
+            endpoint="http://localhost:9114", user="app", password="secret", autocommit=True
+        )
+
+        conn.execute("SELECT 1")
+        self._wait_until(lambda: conn.access_token == "tok-2")
+
+        assert server.paths() == ["/login", "/execute-sql-query", "/login", "/login"]
+
+    @pytest.mark.anyio
+    async def test_async_timer_renewal(self, server, monkeypatch):
+        import asyncio
+
+        import camusdb.aio
+
+        self._short_logins(server, monkeypatch)
+        conn = await camusdb.aio.connect(
+            endpoint="http://localhost:9115",
+            database="test",
+            user="app",
+            password="secret",
+            autocommit=True,
+        )
+        conn._transport._client = httpx.AsyncClient(transport=httpx.MockTransport(server))
+        try:
+            await conn.execute("SELECT 1")
+            deadline = time.monotonic() + 5
+            while conn.access_token != "tok-2":
+                assert time.monotonic() < deadline, "timed out"
+                await asyncio.sleep(0.01)
+        finally:
+            await conn.close()
+
+        assert server.paths() == ["/login", "/execute-sql-query", "/login"]
 
     def test_an_old_token_is_sent_while_a_background_login_replaces_it(self, server, connect):
         server.handlers["/login"] = lambda body, req: {

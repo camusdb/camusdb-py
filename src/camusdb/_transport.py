@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import threading
 import time
+import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -66,8 +67,12 @@ class Transport:
         self.pool = EndpointPool.for_endpoints(config.endpoints)
         self.auth = AuthState(config)
         self._client = httpx.Client(**client_options(config))
+        self._closed = False
+        # The token store calls the renewal timer back through this weak reference.
+        self._ref = weakref.ref(self)
 
     def close(self) -> None:
+        self._closed = True
         self._client.close()
 
     def next_endpoint(self) -> str:
@@ -183,6 +188,7 @@ class Transport:
             return None
         cached = auth.cached()
         if cached is not None and cached.usable:
+            auth.mark_used(self._ref)
             if not cached.fresh:
                 self._start_renewal(cached)
             return cached.value
@@ -190,8 +196,17 @@ class Transport:
             # Another thread may have logged in while this one waited.
             cached = auth.cached()
             if cached is not None and cached.usable:
+                auth.mark_used(self._ref)
                 return cached.value
             return self.login(auth.user or "", auth.password, endpoint=endpoint)
+
+    def renew_on_timer(self, key: tuple[object, ...], stale: Token) -> None:
+        """Replace ``stale`` for the renewal timer of the token store. It runs in the timer thread."""
+        if self._closed or self.auth.key != key:
+            return
+        claimed = self.auth.begin_renewal()
+        if claimed is not None:
+            self._renew(claimed, stale)
 
     def _start_renewal(self, stale: Token) -> None:
         """Start one login in a background thread to replace ``stale``, which is still sent."""
@@ -217,15 +232,23 @@ class Transport:
                 current = auth.cached()
                 if current is None or current.value != stale.value or not auth.can_login:
                     return
-                self.login(auth.user or "", auth.password)
+                # No statement waits for this login, so the new token is not marked as used.
+                self._login(auth.user or "", auth.password)
         except Exception:
-            # The old token is still valid, so nothing failed yet: statements continue to send it.
-            # If it expires first, the next statement logs in itself and gets the error.
+            # The old token is still valid, so nothing failed yet: statements continue to send it, and
+            # the timer or a later statement tries again after the retry delay. If the token expires
+            # first, the next statement logs in itself and gets the error.
             failed = True
         finally:
             self.auth.end_renewal(key, failed)
 
     def login(self, user: str, password: str, *, endpoint: str | None = None) -> str:
+        """Log in for a caller that uses the token: a statement or :meth:`Connection.login`."""
+        value = self._login(user, password, endpoint=endpoint)
+        self.auth.mark_used(self._ref)
+        return value
+
+    def _login(self, user: str, password: str, *, endpoint: str | None = None) -> str:
         target = endpoint or self.pool.next()
         attempt = 0
         while True:

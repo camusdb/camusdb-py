@@ -466,6 +466,14 @@ class AsyncCursor:
         return self._state.rowcount
 
     @property
+    def warning(self) -> str | None:
+        """The warning that the server sent with the last statement, or None.
+
+        See :attr:`camusdb.Cursor.warning`.
+        """
+        return self._state.warning
+
+    @property
     def rownumber(self) -> int | None:
         return self._state.rownumber
 
@@ -514,13 +522,16 @@ class AsyncCursor:
         self._check()
         total = 0
         counted = False
+        warning = None
         for parameters in seq_of_parameters:
             await self.execute(operation, parameters)
             if self._state.rowcount >= 0:
                 total += self._state.rowcount
                 counted = True
+            warning = self._state.warning or warning
         self._state.reset()
         self._state.rowcount = total if counted else -1
+        self._state.warning = warning
         return self
 
     async def stream(
@@ -565,6 +576,8 @@ class AsyncCursor:
         conn = self._connection
         state = conn._state
         state.check_usable()
+        # Unlike a SQL statement, the typed insert always needs the connection's database.
+        database = state.database
         if not table:
             raise ProgrammingError("a table name is required", codes.INVALID_INPUT)
         values = encode_row(row)
@@ -575,7 +588,7 @@ class AsyncCursor:
         try:
             body = await conn._transport.post(
                 proto.INSERT,
-                proto.insert_body(state.database, table, values, txn),
+                proto.insert_body(database, table, values, txn),
                 endpoint=txn.endpoint if txn else None,
                 fallback="insert failed",
             )

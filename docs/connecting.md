@@ -26,7 +26,7 @@ To log a connection string without its password, use `camusdb.redact_connection_
 | Keyword | Connection-string key | Default | What it does |
 | --- | --- | --- | --- |
 | `endpoint` | `Endpoint` | required | The URL of a node. A list, or a comma-separated string, names several nodes. The URL cannot hold a user name or a password: use `user` and `password`. |
-| `database` | `Database` | required for statements | The database that statements and transactions use. A connection without it can still manage databases. See [A connection without a database](administration.md#a-connection-without-a-database). |
+| `database` | `Database` | required for tables | The database that statements and transactions use. A connection without it can still manage databases and run statements that need no database, such as `SHOW DATABASES`. See [A connection without a database](administration.md#a-connection-without-a-database). |
 | `user`, `password` | `User`, `Password` | none | See [Authentication](authentication.md). |
 | `access_token` | `AccessToken` | none | A token that you got elsewhere. See [Authentication](authentication.md). |
 | `timeout` | `Timeout` | `10` | The time limit of each request, in seconds. `commit()` and `rollback()` wait at least 20 seconds. See [A commit with an unknown outcome](transactions.md#a-commit-with-an-unknown-outcome). |

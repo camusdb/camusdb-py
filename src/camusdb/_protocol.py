@@ -140,6 +140,8 @@ class Result:
     schema: list[Column] | None
     rows: list[tuple[Any, ...]]
     rowcount: int
+    # The warning that the server sent with the statement, which succeeded, or None.
+    warning: str | None = None
 
 
 # --- Request bodies -------------------------------------------------------------------------------
@@ -262,20 +264,49 @@ def parse_query(body: Mapping[str, Any]) -> Result:
 
 @decoder("statement")
 def parse_non_query(body: Mapping[str, Any]) -> Result:
-    """A write's row count, and the rows of its RETURNING list when it has one."""
+    """A write's row count, its warning, and the rows of its RETURNING list when it has one."""
     rowcount = parse_rowcount(body)
+    warning = parse_warning(body)
     if isinstance(body.get("columns"), list):
         schema = read_schema(body["columns"])
         raw = body.get("returningRows")
         rows = [decode_row(schema, row) for row in raw] if isinstance(raw, list) else []
-        return Result(schema, rows, rowcount)
-    return Result(None, [], rowcount)
+        return Result(schema, rows, rowcount, warning)
+    return Result(None, [], rowcount, warning)
+
+
+@decoder("DDL statement")
+def parse_ddl(body: Mapping[str, Any]) -> Result:
+    """A schema change: the rows that it wrote, and its warning.
+
+    ``CREATE TABLE ... AS SELECT`` reports the rows that it copied, and every other DDL statement
+    reports 0. A server older than the count sends no ``rows`` field. The count is then not known,
+    and it is -1, as PEP 249 says.
+    """
+    expect_ok(body, "DDL statement failed")
+    raw = body.get("rows")
+    rowcount = -1 if raw is None else int(raw)
+    return Result(None, [], rowcount, parse_warning(body))
 
 
 @decoder("statement")
 def parse_rowcount(body: Mapping[str, Any]) -> int:
     """The ``rows`` count of a write. A missing count is 0."""
     return int(body.get("rows") or 0)
+
+
+def parse_warning(body: Mapping[str, Any]) -> str | None:
+    """The warning that the server sent with a statement that succeeded, or None.
+
+    Today the server sends one with a time-travel copy that copies no rows, such as
+    ``INSERT ... SELECT ... AS OF SYSTEM TIME``: the history at that snapshot can be reclaimed
+    already. An empty string is no warning. The statement succeeded, so a warning that is not a string
+    is ignored, not an error.
+    """
+    raw = body.get("warning")
+    if not isinstance(raw, str):
+        return None
+    return sanitize(raw) or None
 
 
 @decoder("login")

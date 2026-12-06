@@ -231,19 +231,28 @@ class ConnectionState:
 
     @property
     def database(self) -> str:
-        """The database for a call that runs against one.
+        """The database for a call that always runs against one.
 
-        That is a statement, a transaction, ``create_database()`` and ``drop_database()`` with no
-        name, and the branch calls with no name. A connection without a database can still create,
-        branch, drop and list databases by name, ping, read node stats and run backups. Such a
-        connection used to be refused at connect(), so admin code had to name some other database
-        that the call never used.
+        That is a transaction, the typed ``insert()``, ``create_database()`` and ``drop_database()``
+        with no name, and the branch calls with no name. A SQL statement uses
+        :attr:`statement_database` instead. A connection without a database can still create, branch,
+        drop and list databases by name, ping, read node stats and run backups.
 
         Raises ProgrammingError when the connection names no database.
         """
         if self.database_name is None:
             raise ProgrammingError("a database is required", codes.INVALID_INPUT)
         return self.database_name
+
+    @property
+    def statement_database(self) -> str:
+        """The database that a SQL statement carries: the connection's, or ``""`` when it names none.
+
+        A SQL statement can need no database: ``SHOW DATABASES``, ``CREATE DATABASE``,
+        ``SHOW USERS``, ``GRANT`` and ``SET CLUSTER SETTING``. Thus the server decides. It runs such a
+        statement, and it refuses a table read with ``CADB0400``. The .NET driver sends the same.
+        """
+        return self.database_name or ""
 
     def options(
         self,
@@ -270,8 +279,12 @@ class ConnectionState:
             raise aborted_error()
 
     def needs_begin(self) -> bool:
-        """Whether a statement must begin the implicit transaction first (PEP 249 mode)."""
-        return self.txn is None and not self._autocommit
+        """Whether a statement must begin the implicit transaction first (PEP 249 mode).
+
+        A transaction belongs to a database. Thus a connection that names no database begins no
+        implicit transaction, and each statement runs on its own, as with autocommit.
+        """
+        return self.txn is None and not self._autocommit and self.database_name is not None
 
     def statement_failed(self) -> None:
         """Record that a statement sent in the transaction failed.
@@ -334,7 +347,7 @@ class Plan:
         # Reads run in a snapshot with no locking mode, so only writes carry the autocommit options.
         autocommit = state.options() if self.kind is not _sql.StatementKind.QUERY else None
         return proto.sql_body(
-            state.database,
+            state.statement_database,
             self.sql,
             self.parameters,
             txn,
@@ -346,8 +359,7 @@ class Plan:
         if self.kind is _sql.StatementKind.QUERY:
             return proto.parse_query(body)
         if self.kind is _sql.StatementKind.DDL:
-            proto.expect_ok(body, "DDL statement failed")
-            return proto.Result(None, [], -1)
+            return proto.parse_ddl(body)
         return proto.parse_non_query(body)
 
 
@@ -367,7 +379,12 @@ class StreamPlan(Plan):
     def body(self, state: ConnectionState, txn: proto.TransactionHandle | None) -> dict[str, Any]:
         autocommit = state.options() if self.write else None
         return proto.sql_body(
-            state.database, self.sql, self.parameters, txn, autocommit, jsonb_as_text=True
+            state.statement_database,
+            self.sql,
+            self.parameters,
+            txn,
+            autocommit,
+            jsonb_as_text=True,
         )
 
 
@@ -379,6 +396,8 @@ class CursorState:
         self.arraysize = 1
         self.description: tuple[tuple[Any, ...], ...] | None = None
         self.rowcount = -1
+        # The warning that the server sent with the last statement, which succeeded, or None.
+        self.warning: str | None = None
         self.closed = False
         self._rows: list[tuple[Any, ...]] = []
         self._pos = 0
@@ -391,6 +410,7 @@ class CursorState:
     def reset(self) -> None:
         self.description = None
         self.rowcount = -1
+        self.warning = None
         self._rows = []
         self._pos = 0
 
@@ -402,6 +422,7 @@ class CursorState:
         self._rows = result.rows
         self._pos = 0
         self.rowcount = result.rowcount
+        self.warning = result.warning
 
     def set_streaming(self, description: tuple[tuple[Any, ...], ...] | None) -> RowMaker:
         self.description = description
