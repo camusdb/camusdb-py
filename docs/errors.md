@@ -37,8 +37,9 @@ server received the request:
 | `CADB0000` | `UNKNOWN` | The connection failed or timed out after the request was sent. | Only when it is safe to run the request two times. The server can execute the request before the failure, so the outcome is unknown. |
 
 The driver also uses `CADB0000` for an error that has no other code. The driver does not send the
-request again for either code, and `camusdb.is_retryable(exc)` is false for both. The .NET and
-TypeScript drivers use the two codes in the same way.
+request again for either code, and `camusdb.is_retryable(exc)` is false for both. The .NET driver
+from 0.21.4 and the TypeScript driver from 0.18.1 use the two codes in the same way. Their earlier
+versions give `CADB0000` over REST for a refused connection too.
 
 `commit()` and `rollback()` are different. When their answer does not arrive in time, the driver
 sends the same commit or rollback again. When the outcome stays unknown, the driver raises

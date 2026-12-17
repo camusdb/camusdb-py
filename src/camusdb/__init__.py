@@ -62,7 +62,7 @@ from .types import (
     Typed,
 )
 
-__version__ = "0.2.8"
+__version__ = "0.2.9"
 
 # PEP 249 module globals.
 apilevel = "2.0"

@@ -934,7 +934,8 @@ def test_an_unreachable_endpoint_is_paused(server, connect):
         conn.execute("SELECT 1")
 
 
-# Only a failed connect is CADB0001, as in the .NET and TypeScript drivers: the request was not sent.
+# Only a failed connect is CADB0001: the request was not sent. The .NET driver from 0.21.4 and the
+# TypeScript driver from 0.18.1 use the same rule.
 # A failure after the request was sent is CADB0000, because the server can already have executed it.
 # Each case has its own port, because connections to the same endpoints share one pool.
 TRANSPORT_FAILURES = [

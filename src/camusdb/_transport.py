@@ -39,9 +39,10 @@ def translate_transport_error(pool: EndpointPool, endpoint: str, exc: httpx.HTTP
 
     Only a failed connect is ``CADB0001``: the request was not sent, so it is safe to send again.
     Every other failure is ``CADB0000``, because the server can already have executed the request.
-    The .NET and TypeScript drivers use the two codes in the same way. A timeout after the request
-    was sent is a :class:`~camusdb._protocol.AnswerTimeout`, so that a COMMIT or a ROLLBACK can tell
-    it from an answer of the server.
+    The .NET driver from 0.21.4 and the TypeScript driver from 0.18.1 use the two codes in the same
+    way. Their earlier versions give ``CADB0000`` over REST for a refused connection too. A timeout
+    after the request was sent is a :class:`~camusdb._protocol.AnswerTimeout`, so that a COMMIT or a
+    ROLLBACK can tell it from an answer of the server.
     """
     if isinstance(exc, httpx.TimeoutException) and not isinstance(exc, httpx.ConnectTimeout):
         # The server may still be working on the request, so the endpoint is not marked.
