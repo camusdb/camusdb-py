@@ -13,7 +13,7 @@ import httpx
 
 from .. import _protocol as proto
 from .. import codes
-from .._auth import AuthState, Token, busy_login_retry_delay
+from .._auth import AuthState, Token, busy_login_retry_delay, is_rate_limit_refusal
 from .._config import Config
 from .._endpoints import EndpointPool
 from .._transport import LineSplitter, client_options, translate_transport_error
@@ -88,7 +88,9 @@ class AsyncTransport:
             token = await self._token(target)
             response = await self._send(method, target, path, body, token, timeout)
             try:
-                return proto.parse_response(response.status_code, response.content, fallback)
+                return proto.parse_response(
+                    response.status_code, response.content, fallback, response.headers
+                )
             except Error as exc:
                 if attempt == 0 and self._renewable(exc, token):
                     self.auth.discard(token)
@@ -111,7 +113,10 @@ class AsyncTransport:
                         content = await response.aread()
                         try:
                             proto.parse_response(
-                                response.status_code, content, "streaming query failed"
+                                response.status_code,
+                                content,
+                                "streaming query failed",
+                                response.headers,
                             )
                         except Error as exc:
                             if attempt == 0 and self._renewable(exc, token):
@@ -164,11 +169,16 @@ class AsyncTransport:
             if not cached.fresh:
                 self._start_renewal(cached)
             return cached.value
+        # While a login refusal of the rate limit is held, a statement that needs a token fails at
+        # once and sends no login.
+        auth.check_refusal()
         async with self._login_lock:
             cached = auth.cached()
             if cached is not None and cached.usable:
                 auth.mark_used(self._ref)
                 return cached.value
+            # The login that this task waited for can have been refused by the rate limit.
+            auth.check_refusal()
             return await self.login(auth.user or "", auth.password, endpoint=endpoint)
 
     def renew_on_timer(self, key: tuple[object, ...], stale: Token) -> None:
@@ -202,6 +212,7 @@ class AsyncTransport:
 
     async def _renew(self, key: tuple[object, ...], stale: Token) -> None:
         failed = False
+        retry_after: float | None = None
         try:
             auth = self.auth
             async with self._login_lock:
@@ -210,10 +221,11 @@ class AsyncTransport:
                     return
                 # No statement waits for this login, so the new token is not marked as used.
                 await self._login(auth.user or "", auth.password)
-        except Exception:
+        except Exception as exc:
             failed = True
+            retry_after = exc.retry_after if isinstance(exc, Error) else None
         finally:
-            self.auth.end_renewal(key, failed)
+            self.auth.end_renewal(key, failed, retry_after)
 
     async def login(self, user: str, password: str, *, endpoint: str | None = None) -> str:
         """Log in for a caller that uses the token: a statement or ``AsyncConnection.login()``."""
@@ -222,6 +234,7 @@ class AsyncTransport:
         return value
 
     async def _login(self, user: str, password: str, *, endpoint: str | None = None) -> str:
+        key = self.auth.key
         target = endpoint or self.pool.next()
         attempt = 0
         while True:
@@ -231,10 +244,17 @@ class AsyncTransport:
             )
             try:
                 body = proto.parse_response(
-                    response.status_code, response.content, "authentication failed"
+                    response.status_code,
+                    response.content,
+                    "authentication failed",
+                    response.headers,
                 )
                 break
             except Error as exc:
+                if is_rate_limit_refusal(exc):
+                    # A login sent before the retry time is refused again.
+                    self.auth.hold_refusal(key, exc)
+                    raise
                 delay = busy_login_retry_delay(exc, attempt)
                 if delay is None:
                     raise
@@ -251,7 +271,9 @@ class AsyncTransport:
         target = self.pool.next()
         try:
             response = await self._send("POST", target, proto.LOGOUT, None, token, None)
-            proto.parse_response(response.status_code, response.content, "logout failed")
+            proto.parse_response(
+                response.status_code, response.content, "logout failed", response.headers
+            )
         finally:
             self.auth.discard(token)
 

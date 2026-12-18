@@ -4,6 +4,9 @@ The driver raises the standard PEP 249 exceptions. Each exception has:
 
 - `code`: the server's error code, such as `CADB0402`.
 - `message`: the text of the error.
+- `retry_after`: the time in seconds that the server asks you to wait before you send the same
+  request again, or `None`. Most errors do not have it. The server sends it when its
+  [login rate limit](authentication.md#the-login-rate-limit) refuses a login (`CADB0518`).
 
 ```python
 try:

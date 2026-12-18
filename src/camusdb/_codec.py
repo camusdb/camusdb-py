@@ -326,7 +326,7 @@ def ticks_to_date(ticks: int) -> dt.date:
 class Column:
     """One column of a result schema."""
 
-    __slots__ = ("element_type", "jsonb_as_text", "name", "type")
+    __slots__ = ("element_type", "interval_as_text", "jsonb_as_text", "name", "type")
 
     def __init__(
         self,
@@ -334,6 +334,7 @@ class Column:
         type_: ColumnType,
         element_type: ColumnType | None,
         jsonb_as_text: bool = False,
+        interval_as_text: bool = False,
     ) -> None:
         self.name = name
         self.type = type_
@@ -341,6 +342,9 @@ class Column:
         # True on a JSONB column whose cells are JSON strings that hold the document text. Only the
         # server sets the mark. See decode_cell.
         self.jsonb_as_text = jsonb_as_text
+        # True on a STRING column whose cells are intervals in their ISO-8601 text. The cells stay
+        # str. The mark only gives the type name "INTERVAL" in Cursor.description.
+        self.interval_as_text = interval_as_text
 
 
 def read_schema(columns: Any) -> list[Column]:
@@ -358,6 +362,7 @@ def read_schema(columns: Any) -> list[Column]:
                 column_type,
                 _element_type(column.get("elementType")),
                 column_type == ColumnType.JSONB and column.get("jsonbAsText") is True,
+                column_type == ColumnType.STRING and column.get("intervalAsText") is True,
             )
         )
     return schema

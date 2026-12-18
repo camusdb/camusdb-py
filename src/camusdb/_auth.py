@@ -19,6 +19,12 @@ minutes between statements never makes a statement wait for a login.
 
 Busy server: the server refuses a login with CADB0518 when all its key-derivation slots are in use.
 The driver sends that login again, up to three times, after a short random wait.
+
+Rate limit: the server also refuses a login with CADB0518 when the account or the address is past its
+login rate limit. That refusal carries a retry time (the HTTP Retry-After header). The server counts
+each login, also one that it refuses, so the driver sends no login for these credentials before the
+retry time. Until then, a statement that needs a new token gets the refusal at once. See
+_TokenStore.hold_refusal.
 """
 
 from __future__ import annotations
@@ -64,16 +70,36 @@ RENEWAL_RETRY_DELAY = 5.0
 
 # The waits, in seconds, before each new attempt of a login that the server refused as busy
 # (CADB0518). A refused login runs no statement, so a new attempt is always safe. The list is short,
-# because the same code also reports the login rate limit of the account, and a few seconds do not
-# clear that limit. Each wait is random, between 0.5 and 1.5 times its value, so many clients that the
-# server refused together do not come back together.
+# because an older server also reports its login rate limit with the same code and no retry time,
+# and a few seconds do not clear that limit. A refusal that has a retry time is the rate limit, and
+# the driver holds it instead (see MAX_REFUSAL_HOLD). Each wait is random, between 0.5 and 1.5 times
+# its value, so many clients that the server refused together do not come back together.
 BUSY_LOGIN_RETRY_DELAYS: tuple[float, ...] = (0.25, 0.75, 1.5)
+
+# The longest time, in seconds, that the driver holds a login that the rate limit refused, whatever
+# retry time the server sends. It limits the effect of a wrong value. The login windows of the server
+# are one minute long.
+MAX_REFUSAL_HOLD = 120.0
+
+
+def is_rate_limit_refusal(exc: BaseException) -> bool:
+    """True for a login that the server's rate limit refused: ``CADB0518`` with a retry time."""
+    return (
+        isinstance(exc, Error)
+        and exc.code == codes.TOO_MANY_AUTH_ATTEMPTS
+        and exc.retry_after is not None
+    )
 
 
 def busy_login_retry_delay(exc: Error, attempt: int) -> float | None:
-    """The wait before the next attempt of a refused login, or None when no attempt is left."""
+    """The wait before the next attempt of a refused login, or None when no attempt is left.
+
+    A refusal by the rate limit gets None: a login sent before its retry time is refused again.
+    """
     delays = BUSY_LOGIN_RETRY_DELAYS
     if exc.code != codes.TOO_MANY_AUTH_ATTEMPTS or attempt >= len(delays):
+        return None
+    if exc.retry_after is not None:
         return None
     delay = delays[attempt]
     return delay * (0.5 + random.random()) if delay > 0 else 0.0
@@ -129,6 +155,9 @@ class _TokenStore:
         # For each key, the timer that fires at the renewal point of its token, or after the retry
         # delay when a renewal failed.
         self._timers: dict[tuple[object, ...], threading.Timer] = {}
+        # For each key, the login that the rate limit refused, and the time.monotonic() until which
+        # the driver holds it. See hold_refusal.
+        self._held: dict[tuple[object, ...], tuple[Error, float]] = {}
         self._lock = threading.Lock()
 
     def clear(self) -> None:
@@ -141,6 +170,7 @@ class _TokenStore:
             self._renewal_retry_after.clear()
             self._used.clear()
             self._renewers.clear()
+            self._held.clear()
 
     def get(self, key: tuple[object, ...]) -> Token | None:
         with self._lock:
@@ -151,6 +181,8 @@ class _TokenStore:
 
     def put(self, key: tuple[object, ...], token: Token) -> None:
         with self._lock:
+            # A login succeeded, so the rate limit no longer refuses these credentials.
+            self._held.pop(key, None)
             self._tokens[key] = token
             self._tokens.move_to_end(key)
             # The new token served no statement yet. A caller that waited for this login marks it.
@@ -210,19 +242,82 @@ class _TokenStore:
                 return False
             if time.monotonic() < self._renewal_retry_after.get(key, 0.0):
                 return False
+            if self._held_until(key) > 0:
+                return False
             self._renewing.add(key)
             return True
 
-    def end_renewal(self, key: tuple[object, ...], failed: bool) -> None:
+    def end_renewal(
+        self, key: tuple[object, ...], failed: bool, retry_after: float | None = None
+    ) -> None:
+        """Release the claim of :meth:`begin_renewal`.
+
+        After a failure, the next renewal starts after ``RENEWAL_RETRY_DELAY``, or after
+        ``retry_after`` (at most ``MAX_REFUSAL_HOLD``) when the rate limit refused the login.
+        """
         with self._lock:
             self._renewing.discard(key)
             if failed:
-                self._renewal_retry_after[key] = time.monotonic() + RENEWAL_RETRY_DELAY
+                delay = max(RENEWAL_RETRY_DELAY, min(retry_after or 0.0, MAX_REFUSAL_HOLD))
+                self._renewal_retry_after[key] = time.monotonic() + delay
                 # The old token is still valid. The timer, or a later statement, tries again.
                 if key in self._tokens:
-                    self._schedule(key, RENEWAL_RETRY_DELAY)
+                    self._schedule(key, delay)
             else:
                 self._renewal_retry_after.pop(key, None)
+
+    # --- The login rate limit ---------------------------------------------------------------------
+
+    def hold_refusal(self, key: tuple[object, ...], refusal: Error) -> None:
+        """Hold a login of ``key`` that the rate limit refused, until its retry time.
+
+        The hold is at most ``MAX_REFUSAL_HOLD``. Until it ends, :meth:`check_refusal` raises the
+        refusal for each statement that needs a new token, and the driver sends no login for ``key``.
+        The server counts each login that it refuses, so a login sent in this time only makes the
+        refusals continue. A token from before the refusal is still sent until it expires.
+
+        A login that succeeds ends the hold, and so does :meth:`release_refusal`. The end of the hold
+        is random, up to a tenth later, so the connections that one window refused do not all log in
+        at the instant the next window starts.
+        """
+        wait = min(refusal.retry_after or 0.0, MAX_REFUSAL_HOLD)
+        if wait <= 0:
+            return
+        now = time.monotonic()
+        with self._lock:
+            # Expired holds are removed here, so the table does not grow.
+            for old in [k for k, (_, until) in self._held.items() if until <= now]:
+                del self._held[old]
+            self._held[key] = (refusal, now + wait * (1 + 0.1 * random.random()))
+
+    def check_refusal(self, key: tuple[object, ...]) -> None:
+        """Raise the held refusal of ``key`` while it is held.
+
+        Each caller gets a new error of the same class, code and message, whose
+        :attr:`~camusdb.Error.retry_after` is the time that remains.
+        """
+        with self._lock:
+            held = self._held.get(key)
+            remaining = self._held_until(key)
+        if held is None or remaining <= 0:
+            return
+        refusal = held[0]
+        error = type(refusal)(refusal.message, refusal.code)
+        error.retry_after = remaining
+        raise error
+
+    def release_refusal(self, key: tuple[object, ...]) -> None:
+        """End the hold of ``key``: the caller logs in explicitly."""
+        with self._lock:
+            self._held.pop(key, None)
+
+    def _held_until(self, key: tuple[object, ...]) -> float:
+        """The seconds until the hold of ``key`` ends, or zero or less when there is none.
+
+        Call it under the lock.
+        """
+        held = self._held.get(key)
+        return held[1] - time.monotonic() if held is not None else 0.0
 
     # --- The renewal timer ------------------------------------------------------------------------
 
@@ -251,6 +346,9 @@ class _TokenStore:
         * No statement used the token after its login. The token is left to expire.
         * A renewal is in flight. On a failure, that renewal sets the timer again.
         * No open connection used the token.
+
+        After a failed renewal, and while a login refusal is held, it sets the timer again for the end
+        of that wait.
         """
         with self._lock:
             if self._timers.get(key) is not threading.current_thread():
@@ -261,7 +359,9 @@ class _TokenStore:
                 return
             if key in self._renewing:
                 return
-            wait = self._renewal_retry_after.get(key, 0.0) - time.monotonic()
+            wait = max(
+                self._renewal_retry_after.get(key, 0.0) - time.monotonic(), self._held_until(key)
+            )
             if wait > 0:
                 self._schedule(key, wait)
                 return
@@ -339,8 +439,23 @@ class AuthState:
         return key if TOKENS.begin_renewal(key) else None
 
     @staticmethod
-    def end_renewal(key: tuple[object, ...], failed: bool) -> None:
-        TOKENS.end_renewal(key, failed)
+    def end_renewal(
+        key: tuple[object, ...], failed: bool, retry_after: float | None = None
+    ) -> None:
+        TOKENS.end_renewal(key, failed, retry_after)
+
+    @staticmethod
+    def hold_refusal(key: tuple[object, ...], refusal: Error) -> None:
+        """Hold a login of ``key`` that the rate limit refused. See :meth:`_TokenStore.hold_refusal`."""
+        TOKENS.hold_refusal(key, refusal)
+
+    def check_refusal(self) -> None:
+        """Raise the held refusal of these credentials, if there is one."""
+        TOKENS.check_refusal(self._key)
+
+    def release_refusal(self) -> None:
+        """End the hold of these credentials, for an explicit login."""
+        TOKENS.release_refusal(self._key)
 
     @property
     def current_token(self) -> str | None:

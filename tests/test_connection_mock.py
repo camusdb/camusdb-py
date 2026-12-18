@@ -833,6 +833,134 @@ class TestAuthentication:
             conn.execute("SELECT 1")
         assert server.paths() == ["/login"]
 
+    @staticmethod
+    def _rate_limited(retry_after="30"):
+        return httpx.Response(
+            429,
+            headers={"Retry-After": retry_after},
+            json={"status": "failed", "code": "CADB0518", "message": "too many login attempts"},
+        )
+
+    def test_a_rate_limited_login_is_held_until_the_retry_time(self, server, connect):
+        server.handlers["/login"] = lambda body, req: self._rate_limited("30")
+        conn = connect(
+            endpoint="http://localhost:9116", user="app", password="secret", autocommit=True
+        )
+
+        # No quick retries: a login sent before the retry time is refused again.
+        with pytest.raises(camusdb.OperationalError) as first:
+            conn.execute("SELECT 1")
+        assert first.value.code == codes.TOO_MANY_AUTH_ATTEMPTS
+        assert first.value.retry_after == 30.0
+        assert server.paths() == ["/login"]
+
+        # The next statement gets the refusal at once, with the time that remains.
+        with pytest.raises(camusdb.OperationalError) as second:
+            conn.execute("SELECT 1")
+        assert second.value is not first.value
+        assert second.value.code == codes.TOO_MANY_AUTH_ATTEMPTS
+        assert second.value.message == first.value.message
+        assert 25.0 < second.value.retry_after <= 33.0
+        assert server.paths() == ["/login"]
+
+        # Another connection with the same credentials shares the hold.
+        other = connect(
+            endpoint="http://localhost:9116", user="app", password="secret", autocommit=True
+        )
+        with pytest.raises(camusdb.OperationalError):
+            other.execute("SELECT 1")
+        assert server.paths() == ["/login"]
+
+    def test_the_hold_is_capped_and_a_login_after_it_ends_it(self, server, connect, monkeypatch):
+        monkeypatch.setattr(camusdb._auth, "MAX_REFUSAL_HOLD", 0.05)
+        replies = iter([self._rate_limited("3600")])
+        server.handlers["/login"] = lambda body, req: next(
+            replies, {"status": "ok", "token": "tok"}
+        )
+        conn = connect(
+            endpoint="http://localhost:9117", user="app", password="secret", autocommit=True
+        )
+
+        with pytest.raises(camusdb.OperationalError) as info:
+            conn.execute("SELECT 1")
+        assert info.value.retry_after == 3600.0
+        time.sleep(0.1)
+
+        conn.execute("SELECT 1")
+        assert server.paths() == ["/login", "/login", "/execute-sql-query"]
+        assert TOKENS._held == {}
+
+    def test_an_explicit_login_ends_the_hold(self, server, connect):
+        replies = iter([self._rate_limited("30")])
+        server.handlers["/login"] = lambda body, req: next(
+            replies, {"status": "ok", "token": "tok"}
+        )
+        conn = connect(
+            endpoint="http://localhost:9118", user="app", password="secret", autocommit=True
+        )
+        with pytest.raises(camusdb.OperationalError):
+            conn.execute("SELECT 1")
+
+        assert conn.login("app", "secret") == "tok"
+        conn.execute("SELECT 1")
+        assert server.paths() == ["/login", "/login", "/execute-sql-query"]
+
+    def test_a_token_from_before_the_refusal_is_still_sent(self, server, connect):
+        server.handlers["/login"] = lambda body, req: self._rate_limited("30")
+        conn = connect(
+            endpoint="http://localhost:9119", user="app", password="secret", autocommit=True
+        )
+        self._age_token(conn, "old", 0.85)
+
+        # The background renewal is refused. The statements continue with the valid token.
+        conn.execute("SELECT 1")
+        self._wait_for_renewals()
+        conn.execute("SELECT 1")
+        self._wait_for_renewals()
+
+        assert server.paths().count("/login") == 1
+        queries = [
+            headers["authorization"]
+            for path, _, headers in server.requests
+            if path == "/execute-sql-query"
+        ]
+        assert queries == ["Bearer old", "Bearer old"]
+        # The next renewal waits for the retry time, not for the 5-second delay.
+        key = conn._transport.auth.key
+        assert TOKENS._renewal_retry_after[key] - time.monotonic() > 25.0
+        assert TOKENS._timers[key] is not None
+
+    @pytest.mark.anyio
+    async def test_async_rate_limited_login_is_held(self, server):
+        import camusdb.aio
+
+        replies = iter([self._rate_limited("30")])
+        server.handlers["/login"] = lambda body, req: next(
+            replies, {"status": "ok", "token": "tok"}
+        )
+        conn = await camusdb.aio.connect(
+            endpoint="http://localhost:9121",
+            database="test",
+            user="app",
+            password="secret",
+            autocommit=True,
+        )
+        conn._transport._client = httpx.AsyncClient(transport=httpx.MockTransport(server))
+        try:
+            with pytest.raises(camusdb.OperationalError) as first:
+                await conn.execute("SELECT 1")
+            assert first.value.retry_after == 30.0
+            with pytest.raises(camusdb.OperationalError) as second:
+                await conn.execute("SELECT 1")
+            assert 25.0 < second.value.retry_after <= 33.0
+            assert server.paths() == ["/login"]
+
+            assert await conn.login("app", "secret") == "tok"
+            await conn.execute("SELECT 1")
+        finally:
+            await conn.close()
+        assert server.paths() == ["/login", "/login", "/execute-sql-query"]
+
     @pytest.mark.anyio
     async def test_async_background_renewal_and_busy_login(self, server, monkeypatch):
         import camusdb.aio

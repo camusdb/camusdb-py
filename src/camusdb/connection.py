@@ -30,7 +30,7 @@ from ._transport import Transport
 from .errors import DatabaseError, Error, InterfaceError, InternalError, ProgrammingError
 from .retry import is_retryable
 from .rows import RowFactory
-from .types import IsolationLevel, Locking
+from .types import ColumnDescription, IsolationLevel, Locking
 
 __all__ = ["Backups", "Connection", "Cursor", "connect", "run_transaction"]
 
@@ -327,11 +327,16 @@ class Connection:
 
         Use it when the password is not in the connection settings, for example when it comes from
         a secret manager. The driver renews the token with these credentials when it expires.
+
+        It always sends a login. It also ends a hold of the login rate limit (see
+        docs/authentication.md).
         """
         if not user or password is None:
             raise ProgrammingError("a user and a password are required", codes.INVALID_INPUT)
         self._state.check_open()
         self._transport.auth.set_credentials(user, password)
+        # An explicit login is the caller's own decision, so it ends a hold of the login rate limit.
+        self._transport.auth.release_refusal()
         return self._transport.login(user, password)
 
     def logout(self) -> None:
@@ -353,9 +358,12 @@ class Connection:
         return body.get("status") == "ok"
 
     def create_database(self, name: str | None = None, *, if_not_exists: bool = False) -> None:
-        """Create a database: ``name``, or the connection's database."""
+        """Create a database: ``name``, or the connection's database.
+
+        A schema edition (``shop@v2``) raises ProgrammingError, and nothing is sent.
+        """
         self._state.check_open()
-        name = name or self._state.database
+        name = proto.database_name_only(name or self._state.database, "CREATE DATABASE")
         body = {"databaseName": name, "ifNotExists": if_not_exists}
         self._with_create_retry(
             lambda: proto.expect_ok(
@@ -368,20 +376,27 @@ class Connection:
         )
 
     def drop_database(self, name: str | None = None) -> None:
-        """Drop a database: ``name``, or the connection's database."""
+        """Drop a database: ``name``, or the connection's database.
+
+        A schema edition (``shop@v2``) raises ProgrammingError, and nothing is sent.
+        """
         self._state.check_open()
+        name = proto.database_name_only(name or self._state.database, "DROP DATABASE")
         body = self._transport.post(
-            proto.DROP_DATABASE,
-            {"databaseName": name or self._state.database},
-            fallback="drop database failed",
+            proto.DROP_DATABASE, {"databaseName": name}, fallback="drop database failed"
         )
         proto.expect_ok(body, "drop database failed")
 
     def create_branch(
         self, name: str, source: str | None = None, *, if_not_exists: bool = False
     ) -> None:
-        """Create the copy-on-write branch ``name`` of ``source`` (the connection's database by default)."""
-        source = source or self._state.database
+        """Create the copy-on-write branch ``name`` of ``source`` (the connection's database by default).
+
+        A schema edition (``shop@v2``) as ``name`` or ``source`` raises ProgrammingError, and nothing is
+        sent.
+        """
+        source = proto.database_name_only(source or self._state.database, "CREATE DATABASE")
+        name = proto.database_name_only(name, "CREATE DATABASE")
         sql = proto.create_branch_sql(name, source, if_not_exists)
         self._with_create_retry(lambda: self._admin(proto.EXECUTE_NON_QUERY, sql, source), False)
 
@@ -514,7 +529,7 @@ class Cursor:
         return self._connection
 
     @property
-    def description(self) -> tuple[tuple[Any, ...], ...] | None:
+    def description(self) -> tuple[ColumnDescription, ...] | None:
         return self._state.description
 
     @property

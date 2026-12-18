@@ -10,8 +10,9 @@ import os
 import re
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 __all__ = [
     "BINARY",
@@ -20,6 +21,7 @@ __all__ = [
     "ROWID",
     "STRING",
     "Binary",
+    "ColumnDescription",
     "ColumnType",
     "Date",
     "DateFromTicks",
@@ -56,6 +58,70 @@ class ColumnType(enum.IntEnum):
     NUMERIC = 12
     JSONB = 13
     """A JSON document (SQL ``JSONB``, alias ``JSON``). A result cell is its text: see docs/queries.md."""
+
+
+class _DescriptionFields(NamedTuple):
+    name: str
+    type_code: ColumnType
+    display_size: int | None
+    internal_size: int | None
+    precision: int | None
+    scale: int | None
+    null_ok: bool | None
+
+
+class ColumnDescription(_DescriptionFields):
+    """One entry of :attr:`Cursor.description`: one column of a result.
+
+    It is a tuple of the seven PEP 249 fields, so ``name, type_code, *_ = column`` works. The fields
+    have names too: ``column.name`` and ``column.type_code``. The server gives only these two, so the
+    other five fields are None.
+
+    ``type_name`` is the name of the type of the column. It is the name of ``type_code``, such as
+    ``"STRING"`` or ``"INT64"``, or ``"INTERVAL"`` for a column of intervals. An interval comes back as
+    its ISO-8601 text in a ``STRING`` column, so its ``type_code`` is ``ColumnType.STRING``, and
+    ``type_name`` tells it from a string with the same text. The server marks an interval column from
+    2026-12-16. An older server gives ``"STRING"``.
+
+    Equality and the hash are the ones of the tuple, so ``type_name`` does not change them.
+    """
+
+    type_name: str
+
+    def __new__(
+        cls, name: str, type_code: ColumnType, type_name: str | None = None
+    ) -> ColumnDescription:
+        self = super().__new__(cls, name, type_code, None, None, None, None, None)
+        self.type_name = type_code.name if type_name is None else type_name
+        return self
+
+    def __getnewargs__(self) -> tuple[str, ColumnType, str]:
+        # For copy and pickle: the arguments of __new__, not the seven fields.
+        return (self.name, self.type_code, self.type_name)
+
+    # The NamedTuple versions of _make and _replace build the tuple without __new__, so the result has
+    # no type_name. mypy cannot match the generic signature of the base, hence the ignore.
+    @classmethod
+    def _make(cls, iterable: Iterable[Any]) -> ColumnDescription:  # type: ignore[override]
+        name, type_code, *_ = iterable
+        return cls(name, type_code)
+
+    def _replace(self, **changes: Any) -> ColumnDescription:
+        type_name = changes.pop("type_name", self.type_name)
+        unknown = set(changes) - {"name", "type_code"}
+        if unknown:
+            raise ValueError(
+                f"only name, type_code and type_name can change, not {sorted(unknown)}"
+            )
+        return ColumnDescription(
+            changes.get("name", self.name), changes.get("type_code", self.type_code), type_name
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"ColumnDescription(name={self.name!r}, type_code={self.type_code!r}, "
+            f"type_name={self.type_name!r})"
+        )
 
 
 class IsolationLevel(str, enum.Enum):
@@ -116,7 +182,8 @@ class Interval:
 
     **On the wire.** An interval is a value of an expression only: no table column can have this
     type. A query result sends it as its ISO-8601 text (``P1Y2M3DT4H5M6.5S``) in a ``STRING`` column,
-    so the cell reads as a ``str``. Use :meth:`parse` to read it. A parameter is text too, so the SQL
+    so the cell reads as a ``str``. Use :meth:`parse` to read it. The ``type_name`` of such a column
+    in :attr:`Cursor.description` is ``"INTERVAL"`` (see :class:`ColumnDescription`). A parameter is text too, so the SQL
     must cast it: ``CAST(@p AS interval)``. An ``Interval`` or a :class:`datetime.timedelta`
     parameter binds as this text.
 

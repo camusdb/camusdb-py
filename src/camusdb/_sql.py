@@ -62,6 +62,12 @@ _DDL_PREFIXES: tuple[tuple[str, ...], ...] = (
     ("CREATE", "OR", "REPLACE", "FUNCTION"),
     ("DROP", "FUNCTION"),
     ("ALTER", "FUNCTION"),
+    # Inline procedures (server 0.20.1), whose C# body is dollar-quoted text too. ALTER PROCEDURE is the
+    # OWNER TO form. CALL is not here: it runs a procedure, and it is a write (see _DML_VERBS).
+    ("CREATE", "PROCEDURE"),
+    ("CREATE", "OR", "REPLACE", "PROCEDURE"),
+    ("DROP", "PROCEDURE"),
+    ("ALTER", "PROCEDURE"),
 )
 
 
@@ -108,7 +114,8 @@ def _words(sql: str, limit: int | None = None) -> list[_Word]:
             i = _skip_quoted(sql, i, c)
             opens = False
         elif c == "$" and _dollar_quote_length(sql, i) > 0:
-            # The C# body of CREATE FUNCTION: one literal, so its words are not keywords.
+            # The C# body of CREATE FUNCTION or CREATE PROCEDURE: one literal, so its words are not
+            # keywords.
             i = _skip_dollar_quoted(sql, i)
             opens = False
         elif c.isalpha() or c == "_":

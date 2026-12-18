@@ -12,7 +12,7 @@ from ._codec import encode_parameters
 from ._config import Config, coerce_isolation, coerce_locking
 from .errors import Error, InterfaceError, InternalError, ProgrammingError, error_for_code
 from .rows import RowFactory, RowMaker, tuple_row
-from .types import IsolationLevel, Locking
+from .types import ColumnDescription, IsolationLevel, Locking
 
 # A COMMIT or ROLLBACK whose outcome is not resolved yet (CADB0509) is sent again, the same one on the
 # same transaction, never replayed from the start: the commit may already have applied.
@@ -394,7 +394,7 @@ class CursorState:
     def __init__(self, row_factory: RowFactory) -> None:
         self.row_factory = row_factory
         self.arraysize = 1
-        self.description: tuple[tuple[Any, ...], ...] | None = None
+        self.description: tuple[ColumnDescription, ...] | None = None
         self.rowcount = -1
         # The warning that the server sent with the last statement, which succeeded, or None.
         self.warning: str | None = None
@@ -424,7 +424,7 @@ class CursorState:
         self.rowcount = result.rowcount
         self.warning = result.warning
 
-    def set_streaming(self, description: tuple[tuple[Any, ...], ...] | None) -> RowMaker:
+    def set_streaming(self, description: tuple[ColumnDescription, ...] | None) -> RowMaker:
         self.description = description
         self._rows = []
         self._pos = 0

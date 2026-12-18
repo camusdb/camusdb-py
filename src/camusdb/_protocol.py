@@ -16,7 +16,7 @@ from typing import Any, ParamSpec, TypeVar
 from . import codes
 from ._codec import Column, WireValue, decode_row, read_schema
 from .errors import Error, InterfaceError, OperationalError, ProgrammingError, error_for_code
-from .types import ColumnType, IsolationLevel, Locking
+from .types import ColumnDescription, ColumnType, IsolationLevel, Locking
 
 NDJSON = "application/x-ndjson"
 
@@ -201,9 +201,15 @@ def insert_body(
 
 
 def parse_response(
-    status_code: int, content: bytes, fallback: str = "request failed"
+    status_code: int,
+    content: bytes,
+    fallback: str = "request failed",
+    headers: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Decode a JSON response, and raise the server's error if the response is a failure."""
+    """Decode a JSON response, and raise the server's error if the response is a failure.
+
+    The ``Retry-After`` header of a failure becomes :attr:`Error.retry_after`.
+    """
     try:
         body = json.loads(content) if content else None
     except (ValueError, RecursionError):
@@ -211,13 +217,40 @@ def parse_response(
 
     if isinstance(body, dict):
         if status_code >= 400 or body.get("status") == "failed":
-            raise error_for_code(body.get("code"), sanitize(body.get("message")) or fallback)
+            raise error_for_code(
+                body.get("code"),
+                sanitize(body.get("message")) or fallback,
+                retry_after=retry_after_seconds(headers),
+            )
         return body
 
     if status_code >= 400:
         text = sanitize(content.decode("utf-8", "replace")) or fallback
         raise error_for_code(codes.UNKNOWN, f"HTTP {status_code}: {text}")
     raise InterfaceError(f"{fallback}: the server sent no JSON object")
+
+
+# The longest Retry-After value that the driver reads: about 31 years. A longer value is not a
+# real wait, and the hold of a login refusal is capped at 2 minutes anyway.
+_MAX_RETRY_AFTER_DIGITS = 9
+
+
+def retry_after_seconds(headers: Mapping[str, str] | None) -> float | None:
+    """The HTTP ``Retry-After`` header in its seconds form, or None.
+
+    The server sends it, in whole seconds, on a login that its rate limit refused. The date form, and
+    any value that is not a positive whole number, give None.
+    """
+    if headers is None:
+        return None
+    value = headers.get("retry-after")
+    if value is None:
+        return None
+    value = value.strip()
+    if not value.isascii() or not value.isdigit() or len(value) > _MAX_RETRY_AFTER_DIGITS:
+        return None
+    seconds = int(value)
+    return float(seconds) if seconds > 0 else None
 
 
 def expect_ok(body: Mapping[str, Any], fallback: str) -> None:
@@ -340,6 +373,24 @@ def quote_identifier(name: str) -> str:
     return f"`{name}`"
 
 
+def database_name_only(name: str, statement: str) -> str:
+    """Return ``name`` when it names a database. Raise for a schema edition, such as ``shop@v2``.
+
+    A request selects a schema edition with ``database@edition``, so a connection can hold that form.
+    A database name cannot hold ``@``. The server refuses such a name too, but its error does not
+    name the cause. The name is not cut at the ``@``: a drop removes the database with all its
+    editions, so the caller must name the database.
+    """
+    separator = name.find("@")
+    if separator < 0:
+        return name
+    raise ProgrammingError(
+        f"{statement} takes the name of a database, and '{name}' names a schema edition; "
+        f"use the database name '{name[:separator]}'",
+        codes.INVALID_INPUT,
+    )
+
+
 def create_branch_sql(name: str, source: str, if_not_exists: bool) -> str:
     condition = "IF NOT EXISTS " if if_not_exists else ""
     return f"CREATE DATABASE {condition}{quote_identifier(name)} BRANCH FROM {quote_identifier(source)}"
@@ -411,12 +462,26 @@ class StreamDecoder:
             raise error_for_code(meta.get("code"), sanitize(meta.get("message")))
 
 
-def description(schema: list[Column] | None) -> tuple[tuple[Any, ...], ...] | None:
-    """The PEP 249 ``description`` of a result: name, type_code and five unknown fields."""
+# The type_name of a column that the server marked as intervals. The .NET driver gives "Interval"
+# from GetDataTypeName. This driver writes the names of ColumnType in capitals.
+INTERVAL_TYPE_NAME = "INTERVAL"
+
+
+def description(schema: list[Column] | None) -> tuple[ColumnDescription, ...] | None:
+    """The PEP 249 ``description`` of a result: name, type_code and five unknown fields.
+
+    Each entry also has ``type_name``, which is ``"INTERVAL"`` for a column that the server marked as
+    intervals. See :class:`camusdb.ColumnDescription`.
+    """
     if schema is None:
         return None
     return tuple(
-        (column.name, ColumnType(column.type), None, None, None, None, None) for column in schema
+        ColumnDescription(
+            column.name,
+            ColumnType(column.type),
+            INTERVAL_TYPE_NAME if column.interval_as_text else None,
+        )
+        for column in schema
     )
 
 

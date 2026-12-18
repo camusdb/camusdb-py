@@ -39,7 +39,15 @@ class Error(Exception):
 
     ``code`` is the server's ``CADBxxxx`` code, or a client code (``CADB0000`` for a failure that
     has no code of its own). ``message`` is the text without the code.
+
+    ``retry_after`` is the time in seconds that the server asks the caller to wait before it sends
+    the same request again, or None when the server gave no time. The server gives it when its login
+    rate limit refuses a login (``CADB0518``): it is the time until the limit starts a new window, and
+    a login sent sooner is refused again. It comes from the HTTP ``Retry-After`` header. See
+    docs/authentication.md.
     """
+
+    retry_after: float | None = None
 
     def __init__(self, message: str = "", code: str = codes.UNKNOWN) -> None:
         super().__init__(f"{code}: {message}" if message else code)
@@ -132,15 +140,20 @@ _BY_FAMILY: dict[str, type[Error]] = {
 }
 
 
-def error_for_code(code: str | None, message: str = "") -> Error:
+def error_for_code(
+    code: str | None, message: str = "", *, retry_after: float | None = None
+) -> Error:
     """Return the exception for a server ``code`` and ``message``.
 
     The class follows PEP 249: a constraint failure is an :class:`IntegrityError`, a statement error is
     a :class:`ProgrammingError`, and so on. A code that is not known falls back to its family, then to
-    :class:`DatabaseError`.
+    :class:`DatabaseError`. ``retry_after`` becomes :attr:`Error.retry_after`.
     """
     code = code or codes.UNKNOWN
     cls = _BY_CODE.get(code) or _BY_FAMILY.get(code[:6]) or DatabaseError
     if code == codes.UNKNOWN:
         cls = DatabaseError
-    return cls(message, code)
+    error = cls(message, code)
+    if retry_after is not None:
+        error.retry_after = retry_after
+    return error

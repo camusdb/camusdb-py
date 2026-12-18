@@ -1,3 +1,4 @@
+import httpx
 import pytest
 
 import camusdb
@@ -52,6 +53,42 @@ def test_a_failed_body_raises_its_code():
 def test_a_failure_without_json():
     with pytest.raises(camusdb.DatabaseError, match="HTTP 502"):
         parse_response(502, b"<html>bad gateway</html>")
+
+
+def test_the_retry_after_header_becomes_retry_after():
+    content = b'{"status":"failed","code":"CADB0518","message":"too many login attempts"}'
+    headers = httpx.Headers({"Retry-After": "42"})
+    with pytest.raises(camusdb.OperationalError) as info:
+        parse_response(429, content, headers=headers)
+    assert info.value.code == codes.TOO_MANY_AUTH_ATTEMPTS
+    assert info.value.retry_after == 42.0
+
+    # Without the header, and on every other error, it is None.
+    with pytest.raises(camusdb.OperationalError) as info:
+        parse_response(429, content)
+    assert info.value.retry_after is None
+    assert camusdb.ProgrammingError("x", "CADB0011").retry_after is None
+
+
+@pytest.mark.parametrize(
+    ("value", "seconds"),
+    [
+        ("30", 30.0),
+        (" 5 ", 5.0),
+        ("0", None),
+        ("-1", None),
+        ("1.5", None),
+        ("Wed, 21 Oct 2015 07:28:00 GMT", None),
+        ("\u0661\u0662", None),  # Arabic-Indic digits: isdigit() is true, but HTTP has ASCII only.
+        ("9999999999", None),
+        ("", None),
+    ],
+)
+def test_only_the_seconds_form_of_retry_after_is_read(value, seconds):
+    # A plain mapping, because httpx.Headers refuses the non-ASCII value. httpx.Headers is case-blind.
+    assert proto.retry_after_seconds({"retry-after": value}) == seconds
+    assert proto.retry_after_seconds({}) is None
+    assert proto.retry_after_seconds(None) is None
 
 
 def test_sanitize_masks_secrets_and_control_characters():

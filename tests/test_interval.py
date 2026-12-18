@@ -161,6 +161,117 @@ class TestParameters:
         assert encode_value("@p", Typed(None, ColumnType.STRING)) == {"type": ColumnType.NULL}
 
 
+# The columns of a result with one interval column, as the server sends them.
+_MARKED_COLUMNS = (
+    {"name": "id", "type": 2},
+    {"name": "elapsed", "type": 3, "intervalAsText": True},
+    {"name": "name", "type": 3},
+    {"name": "doc", "type": 13, "jsonbAsText": True},
+    # The mark means nothing on a column that is not a STRING.
+    {"name": "n", "type": 2, "intervalAsText": True},
+    # A false mark is no mark.
+    {"name": "label", "type": 3, "intervalAsText": False},
+)
+
+
+class TestIntervalColumnMark:
+    """The server marks an interval column with ``intervalAsText`` (2026-12-16, a6c8d6038).
+
+    The type stays STRING and the cell stays str. Only ``type_name`` in the description changes, as
+    GetDataTypeName gives ``Interval`` in the .NET driver (c5f7998).
+    """
+
+    def test_the_description_names_an_interval_column(self):
+        from camusdb import _protocol as proto
+        from camusdb._codec import read_schema
+
+        description = proto.description(read_schema(list(_MARKED_COLUMNS)))
+        assert [(d.name, d.type_code, d.type_name) for d in description] == [
+            ("id", ColumnType.INT64, "INT64"),
+            ("elapsed", ColumnType.STRING, "INTERVAL"),
+            ("name", ColumnType.STRING, "STRING"),
+            ("doc", ColumnType.JSONB, "JSONB"),
+            ("n", ColumnType.INT64, "INT64"),
+            ("label", ColumnType.STRING, "STRING"),
+        ]
+        # A type code that this driver does not know reads as NULL.
+        assert proto.description(read_schema([{"name": "x", "type": 99}]))[0].type_name == "NULL"
+
+    def test_a_server_without_the_mark_gives_string(self):
+        from camusdb import _protocol as proto
+        from camusdb._codec import read_schema
+
+        (column,) = proto.description(read_schema([{"name": "elapsed", "type": 3}]))
+        assert column.type_name == "STRING"
+
+    def test_the_entry_is_still_a_seven_field_tuple(self):
+        column = camusdb.ColumnDescription("elapsed", ColumnType.STRING, "INTERVAL")
+        assert len(column) == 7
+        name, type_code, *rest = column
+        assert (name, type_code, rest) == ("elapsed", ColumnType.STRING, [None] * 5)
+        assert column == ("elapsed", ColumnType.STRING, None, None, None, None, None)
+        assert column[1] == camusdb.STRING
+        assert (column.display_size, column.internal_size, column.null_ok) == (None, None, None)
+        assert repr(column) == (
+            "ColumnDescription(name='elapsed', type_code=<ColumnType.STRING: 3>, "
+            "type_name='INTERVAL')"
+        )
+
+    def test_copy_pickle_and_replace_keep_the_type_name(self):
+        import copy
+        import pickle
+
+        column = camusdb.ColumnDescription("elapsed", ColumnType.STRING, "INTERVAL")
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            again = pickle.loads(pickle.dumps(column, protocol))
+            assert type(again) is camusdb.ColumnDescription
+            assert (again, again.type_name) == (column, "INTERVAL")
+        assert copy.copy(column).type_name == "INTERVAL"
+        assert copy.deepcopy(column).type_name == "INTERVAL"
+
+        renamed = column._replace(name="span")
+        assert (renamed.name, renamed.type_name) == ("span", "INTERVAL")
+        assert column._replace(type_name="STRING").type_name == "STRING"
+        with pytest.raises(ValueError, match="scale"):
+            column._replace(scale=2)
+        made = camusdb.ColumnDescription._make(
+            ("x", ColumnType.INT64, None, None, None, None, None)
+        )
+        assert (made.name, made.type_name) == ("x", "INT64")
+
+    def test_a_cursor_reports_the_mark_and_keeps_the_text(self):
+        import json
+
+        import httpx
+
+        rows = [[1, "P1DT2H", "a", "{}", 5, "b"]]
+
+        def handler(request):
+            if request.url.path == "/execute-sql-query-stream":
+                lines = [{"status": "ok", "columns": _MARKED_COLUMNS}, rows[0], {"status": "ok"}]
+                return httpx.Response(200, content="\n".join(json.dumps(x) for x in lines))
+            return httpx.Response(
+                200, json={"status": "ok", "columns": _MARKED_COLUMNS, "rows": rows}
+            )
+
+        with camusdb.connect(
+            endpoint="http://localhost:9500", database="test", autocommit=True
+        ) as conn:
+            conn._transport._client = httpx.Client(transport=httpx.MockTransport(handler))
+            cur = conn.execute("SELECT * FROM t")
+            assert cur.description[1].type_name == "INTERVAL"
+            assert cur.description[1][1] == ColumnType.STRING
+            assert cur.fetchone()[1] == "P1DT2H"
+
+            cur = conn.cursor(row_factory=camusdb.rows.dict_row)
+            cur.execute("SELECT * FROM t")
+            assert cur.fetchone()["elapsed"] == "P1DT2H"
+
+            streamed = conn.cursor()
+            assert [row[1] for row in streamed.stream("SELECT * FROM t")] == ["P1DT2H"]
+            assert streamed.description[1].type_name == "INTERVAL"
+
+
 def test_a_result_interval_reads_as_text():
     # The cell of an interval is a STRING. Interval.parse reads it.
     cell = decode_cell("P1DT2H3M4.123457S", ColumnType.STRING)

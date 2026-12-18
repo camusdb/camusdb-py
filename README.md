@@ -37,7 +37,7 @@ with camusdb.connect("Endpoint=http://localhost:5095;Database=test") as conn:
 - [Connecting](https://github.com/camusdb/camusdb-py/blob/main/docs/connecting.md): the connection
   string, the settings, and several nodes.
 - [Queries](https://github.com/camusdb/camusdb-py/blob/main/docs/queries.md): parameters, types,
-  results and streaming.
+  results, streaming, and inline functions and procedures.
 - [Transactions](https://github.com/camusdb/camusdb-py/blob/main/docs/transactions.md): commit,
   autocommit, schema changes, isolation, retries, a commit with an unknown outcome and the commit
   timestamp.
@@ -47,6 +47,8 @@ with camusdb.connect("Endpoint=http://localhost:5095;Database=test") as conn:
   the error codes.
 - [Administration](https://github.com/camusdb/camusdb-py/blob/main/docs/administration.md):
   databases, branches, node statistics and backups.
+- [Schema editions](https://github.com/camusdb/camusdb-py/blob/main/docs/schema-editions.md): an old
+  and a new schema on one database during a deploy, and database aliases.
 - [asyncio and threads](https://github.com/camusdb/camusdb-py/blob/main/docs/asyncio.md).
 
 ## Not in this version

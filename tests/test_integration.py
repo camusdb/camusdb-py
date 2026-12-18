@@ -522,3 +522,115 @@ def test_interval(endpoint, database):
             {"limit": dt.timedelta(hours=1)},
         )
         assert cur.fetchall() == [("long", "PT3H")]
+
+
+def test_interval_column_mark(endpoint, database):
+    """The server marks an interval column (2026-12-16). The type and the cell stay STRING."""
+    sql = (
+        "SELECT CAST(@a AS interval) AS span, 'P1D' AS label, "
+        "CAST(@t AS datetime) - CAST(@t AS datetime) AS zero, CAST(@t AS datetime) AS t"
+    )
+    parameters = {"a": dt.timedelta(hours=2), "t": dt.datetime(2024, 1, 31, tzinfo=UTC)}
+    with camusdb.connect(endpoint=endpoint, database=database, autocommit=True) as conn:
+        cur = conn.execute(sql, parameters)
+        if cur.description[0].type_name == "STRING":
+            pytest.skip("the server is older than the interval mark (2026-12-16)")
+        assert [(c.type_code, c.type_name) for c in cur.description] == [
+            (ColumnType.STRING, "INTERVAL"),
+            (ColumnType.STRING, "STRING"),
+            (ColumnType.STRING, "INTERVAL"),
+            (ColumnType.DATETIME, "DATETIME"),
+        ]
+        assert cur.fetchone()[:3] == ("PT2H", "P1D", "PT0S")
+
+        streaming = conn.cursor()
+        assert [row[:3] for row in streaming.stream(sql, parameters)] == [("PT2H", "P1D", "PT0S")]
+        assert [c.type_name for c in streaming.description] == [
+            "INTERVAL",
+            "STRING",
+            "INTERVAL",
+            "DATETIME",
+        ]
+
+
+def test_inline_procedure_ddl(endpoint, database):
+    """CREATE PROCEDURE goes to the DDL endpoint, so it opens no implicit transaction (0.2.10)."""
+    procedure = "p_" + uuid.uuid4().hex[:10]
+    table = "acc_" + uuid.uuid4().hex[:10]
+    with camusdb.connect(endpoint=endpoint, database=database) as conn:
+        conn.execute(
+            f"CREATE TABLE {table} (name STRING PRIMARY KEY NOT NULL, balance INT64 NOT NULL)"
+        )
+        conn.execute(f"INSERT INTO {table} (name, balance) VALUES ('a', 100), ('b', 0)")
+        conn.commit()
+        try:
+            conn.execute(
+                f"CREATE OR REPLACE PROCEDURE {procedure}(source STRING, target STRING, "
+                "amount INT64) LANGUAGE csharp AS $$\n"
+                f'    await Sql.Set("n", source).Set("a", amount).ExecuteAsync('
+                f'"UPDATE {table} SET balance = balance - @a WHERE name = @n");\n'
+                f'    await Sql.Set("n", target).Set("a", amount).ExecuteAsync('
+                f'"UPDATE {table} SET balance = balance + @a WHERE name = @n");\n'
+                "$$"
+            )
+        except camusdb.Error as exc:
+            if exc.code == codes.INLINE_FUNCTIONS_DISABLED:
+                pytest.skip("the server has inline_procedures_enabled off")
+            if exc.code == codes.SQL_SYNTAX_ERROR:
+                pytest.skip("the server is older than inline procedures (0.20.1)")
+            raise
+        assert not conn.in_transaction
+        names = [row[0] for row in conn.execute("SHOW PROCEDURES").fetchall()]
+        conn.commit()
+        assert procedure in names
+
+        with camusdb.connect(endpoint=endpoint, database=database, autocommit=True) as caller:
+            cur = caller.execute(
+                f"CALL {procedure}(@source, @target, @amount)",
+                {"source": "a", "target": "b", "amount": 30},
+            )
+            assert cur.rowcount == 2
+            balances = caller.execute(f"SELECT name, balance FROM {table} ORDER BY name")
+            assert balances.fetchall() == [("a", 70), ("b", 30)]
+
+        conn.execute(f"DROP PROCEDURE {procedure}")
+        assert not conn.in_transaction
+
+
+def test_schema_edition(endpoint):
+    """An edition block with the implicit transaction, then statements through ``db@v2``."""
+    name = "ed_" + uuid.uuid4().hex[:10]
+    with camusdb.connect(endpoint=endpoint, autocommit=True) as admin:
+        admin.create_database(name)
+        try:
+            with camusdb.connect(endpoint=endpoint, database=name, autocommit=True) as conn:
+                conn.execute("CREATE TABLE orders (id INT64 PRIMARY KEY NOT NULL, total INT64)")
+                conn.execute("INSERT INTO orders (id, total) VALUES (1, 10)")
+
+            with camusdb.connect(endpoint=endpoint, database=name) as conn:
+                try:
+                    with conn.transaction():
+                        conn.execute("BEGIN EDITION 'v2'")
+                        conn.execute(
+                            "ALTER TABLE orders ADD COLUMN region STRING NOT NULL USING ('unknown')"
+                        )
+                        conn.execute("ALTER TABLE orders RENAME TO customer_orders")
+                except camusdb.Error as exc:
+                    if exc.code in (codes.SQL_SYNTAX_ERROR, "CADB0856"):
+                        pytest.skip(f"the server has no schema editions: {exc.message}")
+                    raise
+
+            edition = f"{name}@v2"
+            with camusdb.connect(endpoint=endpoint, database=edition, autocommit=True) as v2:
+                rows = v2.execute("SELECT id, total, region FROM customer_orders").fetchall()
+                assert rows == [(1, 10, "unknown")]
+                for call in (v2.create_database, v2.drop_database):
+                    with pytest.raises(camusdb.ProgrammingError, match="names a schema edition"):
+                        call()
+            with camusdb.connect(endpoint=endpoint, database=name, autocommit=True) as old:
+                assert old.execute("SELECT id, total FROM orders").fetchall() == [(1, 10)]
+
+            cur = admin.execute(f"ALTER DATABASE {name} ROLLBACK EDITION 'v2'")
+            assert "region" in (cur.warning or "")
+        finally:
+            admin.drop_database(name)

@@ -38,7 +38,8 @@ with conn.transaction():
 
 A schema statement, such as `CREATE TABLE`, does not begin a transaction. With no transaction open,
 it commits at once. In an open transaction, the server setting `transactional_ddl_enabled` decides
-what the statement does. The setting is off by default, and the server got it on 2026-11-22.
+what the statement does. The server got the setting on 2026-11-22, and it is on by default since
+2026-11-29.
 
 - **Setting off, or an older server.** The statement commits at once. A later `rollback()` does not
   undo it.

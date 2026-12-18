@@ -65,6 +65,10 @@ stored value can be an interval. Use it for date arithmetic, for example
 
 - A result interval comes back as ISO-8601 text (`P1DT2H`, `P-7D`, `PT0S`) in a `STRING` column, so
   the cell is a `str`.
+- The server marks an interval column (server from 2026-12-16). For such a column,
+  `cur.description[i].type_name` is `"INTERVAL"`. The `type_code` stays `ColumnType.STRING`, and the
+  cell stays a `str`. For a string column, and for each column from an older server, `type_name` is
+  `"STRING"`. The mark lets code find the cells to give to `Interval.parse()`.
 - `camusdb.Interval.parse(text)` reads the text. An `Interval` has the `months`, `days` and
   `microseconds` parts. `str()` gives the ISO-8601 text.
 - `Interval.to_timedelta()` gives a `datetime.timedelta`. A `timedelta` has no months, so an interval
@@ -144,7 +148,10 @@ cur.fetchone()
 cur.fetchall()
 ```
 
-- `cur.description` gives the name and the type of each column.
+- `cur.description` gives the name and the type of each column. Each entry is a
+  `camusdb.ColumnDescription`: a tuple of the seven PEP 249 fields, with `name` and `type_code` as
+  attributes too. From 0.2.10, each entry also has `type_name`, such as `"STRING"`, `"INT64"` or
+  `"INTERVAL"`. See [INTERVAL](#interval).
 - `cur.rowcount` is the number of rows that a query returned or that a write changed. For
   `CREATE TABLE ... AS SELECT`, it is the number of rows that the statement copied. For other DDL
   statements, it is 0. With a server that sends no count for DDL, it is -1.
@@ -252,5 +259,53 @@ conn.execute("SELECT slugify(title) FROM posts").fetchall()
 | `CADB0844` | `FUNCTION_HAS_DEPENDENTS` | A view or a `CHECK` uses the function. |
 | `CADB0845` | `INLINE_FUNCTION_UNAVAILABLE_ON_NODE` | This node cannot compile the function. |
 | `CADB0809` | `EXTENSION_FUNCTION_FAILED` | The body threw an exception. |
+
+The driver retries none of these errors.
+
+## Inline procedures
+
+An inline procedure is a procedure whose C# body is dollar-quoted text in `CREATE PROCEDURE`. It
+needs server 0.20.1 or later. The user needs the `CREATE` privilege on the database. The server
+setting `inline_procedures_enabled` must be `true`.
+
+```python
+conn.execute("""
+    CREATE OR REPLACE PROCEDURE transfer(source STRING, target STRING, amount INT64)
+    LANGUAGE csharp AS $$
+        await Sql.Set("n", source).Set("a", amount)
+                 .ExecuteAsync("UPDATE accounts SET balance = balance - @a WHERE name = @n");
+        await Sql.Set("n", target).Set("a", amount)
+                 .ExecuteAsync("UPDATE accounts SET balance = balance + @a WHERE name = @n");
+    $$
+""")
+cur = conn.execute(
+    "CALL transfer(@source, @target, @amount)",
+    {"source": "alice", "target": "bob", "amount": 10},
+)
+print(cur.rowcount)  # The number of rows that the SQL of the body changed.
+```
+
+- `CREATE [OR REPLACE] PROCEDURE`, `DROP PROCEDURE` and `ALTER PROCEDURE ... OWNER TO` are schema
+  changes. From 0.2.10, the driver sends them to the DDL endpoint. Earlier versions sent them to the
+  non-query endpoint, and a server before 0.20.1 does not run them there.
+- `CALL` is a write. It returns no rows, and `rowcount` is the number of rows that the body changed.
+- The `@a` and `@n` names in the body belong to the SQL of the body. They are not parameters of the
+  statement. The driver sends the body as you write it.
+- A procedure name that is a keyword goes between backticks: ``CALL `order`(@id)``.
+- `SHOW PROCEDURES` and `SHOW CREATE PROCEDURE name` return rows. Functions and procedures share one
+  set of names.
+- `CALL` needs the `EXECUTE` privilege: `GRANT EXECUTE ON PROCEDURE transfer TO teller`. Before a
+  `GRANT`, only the owner and the superusers can call an inline procedure. A call without the
+  privilege gets `CADB0517`.
+
+Inline procedures use the compile and budget codes of inline functions (`CADB0838` to `CADB0841`),
+and these codes:
+
+| Code | Name | When |
+| --- | --- | --- |
+| `CADB0822` | `PROCEDURE_FAILED` | The body threw an exception. |
+| `CADB0823` | `EXTENSION_CAUGHT_SQL_ERROR` | The body caught an error of its own SQL and returned. |
+| `CADB0851` | `PROCEDURE_ALREADY_EXISTS` | The name is taken. |
+| `CADB0852` | `PROCEDURE_OWNER_MISSING` | The owner of the procedure does not exist. A superuser fixes it with `ALTER PROCEDURE ... OWNER TO`. |
 
 The driver retries none of these errors.

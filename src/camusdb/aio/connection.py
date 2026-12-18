@@ -29,7 +29,7 @@ from .._protocol import Branch, HlcTimestamp
 from ..errors import DatabaseError, Error, InterfaceError, InternalError, ProgrammingError
 from ..retry import is_retryable
 from ..rows import RowFactory
-from ..types import IsolationLevel, Locking
+from ..types import ColumnDescription, IsolationLevel, Locking
 from ._transport import AsyncTransport
 
 __all__ = ["AsyncBackups", "AsyncConnection", "AsyncCursor", "connect", "run_transaction"]
@@ -288,6 +288,8 @@ class AsyncConnection:
             raise ProgrammingError("a user and a password are required", codes.INVALID_INPUT)
         self._state.check_open()
         self._transport.auth.set_credentials(user, password)
+        # An explicit login is the caller's own decision, so it ends a hold of the login rate limit.
+        self._transport.auth.release_refusal()
         return await self._transport.login(user, password)
 
     async def logout(self) -> None:
@@ -309,7 +311,8 @@ class AsyncConnection:
         self, name: str | None = None, *, if_not_exists: bool = False
     ) -> None:
         self._state.check_open()
-        body = {"databaseName": name or self._state.database, "ifNotExists": if_not_exists}
+        name = proto.database_name_only(name or self._state.database, "CREATE DATABASE")
+        body = {"databaseName": name, "ifNotExists": if_not_exists}
 
         async def create() -> None:
             proto.expect_ok(
@@ -323,17 +326,17 @@ class AsyncConnection:
 
     async def drop_database(self, name: str | None = None) -> None:
         self._state.check_open()
+        name = proto.database_name_only(name or self._state.database, "DROP DATABASE")
         body = await self._transport.post(
-            proto.DROP_DATABASE,
-            {"databaseName": name or self._state.database},
-            fallback="drop database failed",
+            proto.DROP_DATABASE, {"databaseName": name}, fallback="drop database failed"
         )
         proto.expect_ok(body, "drop database failed")
 
     async def create_branch(
         self, name: str, source: str | None = None, *, if_not_exists: bool = False
     ) -> None:
-        source = source or self._state.database
+        source = proto.database_name_only(source or self._state.database, "CREATE DATABASE")
+        name = proto.database_name_only(name, "CREATE DATABASE")
         sql = proto.create_branch_sql(name, source, if_not_exists)
 
         async def create() -> None:
@@ -458,7 +461,7 @@ class AsyncCursor:
         return self._connection
 
     @property
-    def description(self) -> tuple[tuple[Any, ...], ...] | None:
+    def description(self) -> tuple[ColumnDescription, ...] | None:
         return self._state.description
 
     @property

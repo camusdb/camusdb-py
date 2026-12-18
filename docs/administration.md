@@ -16,6 +16,11 @@ conn.database = "shop_test"  # use another database on this connection
 
 Without a name, these methods use the connection's database.
 
+`create_database()`, `drop_database()` and `create_branch()` take the name of a database, not of a
+[schema edition](schema-editions.md). From 0.2.10, a name such as `shop@v2` raises
+`ProgrammingError` with the code `CADB0400` before the driver sends anything. To keep the old name of
+a renamed database, see [Database aliases](schema-editions.md#database-aliases).
+
 ### A connection without a database
 
 A connection that only creates, branches, drops or lists databases by name does not need

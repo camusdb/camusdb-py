@@ -14,7 +14,7 @@ import httpx
 
 from . import _protocol as proto
 from . import codes
-from ._auth import AuthState, Token, busy_login_retry_delay
+from ._auth import AuthState, Token, busy_login_retry_delay, is_rate_limit_refusal
 from ._config import Config
 from ._endpoints import EndpointPool
 from .errors import Error, InterfaceError, OperationalError
@@ -117,7 +117,9 @@ class Transport:
             token = self._token(target)
             response = self._send(method, target, path, body, token, timeout)
             try:
-                return proto.parse_response(response.status_code, response.content, fallback)
+                return proto.parse_response(
+                    response.status_code, response.content, fallback, response.headers
+                )
             except Error as exc:
                 if attempt == 0 and self._renewable(exc, token):
                     self.auth.discard(token)
@@ -139,7 +141,10 @@ class Transport:
                         content = response.read()
                         try:
                             proto.parse_response(
-                                response.status_code, content, "streaming query failed"
+                                response.status_code,
+                                content,
+                                "streaming query failed",
+                                response.headers,
                             )
                         except Error as exc:
                             if attempt == 0 and self._renewable(exc, token):
@@ -193,12 +198,17 @@ class Transport:
             if not cached.fresh:
                 self._start_renewal(cached)
             return cached.value
+        # While a login refusal of the rate limit is held, a statement that needs a token fails at
+        # once and sends no login.
+        auth.check_refusal()
         with auth.login_lock():
             # Another thread may have logged in while this one waited.
             cached = auth.cached()
             if cached is not None and cached.usable:
                 auth.mark_used(self._ref)
                 return cached.value
+            # The login that this thread waited for can have been refused by the rate limit.
+            auth.check_refusal()
             return self.login(auth.user or "", auth.password, endpoint=endpoint)
 
     def renew_on_timer(self, key: tuple[object, ...], stale: Token) -> None:
@@ -225,6 +235,7 @@ class Transport:
 
     def _renew(self, key: tuple[object, ...], stale: Token) -> None:
         failed = False
+        retry_after: float | None = None
         try:
             auth = self.auth
             with auth.login_lock():
@@ -235,13 +246,15 @@ class Transport:
                     return
                 # No statement waits for this login, so the new token is not marked as used.
                 self._login(auth.user or "", auth.password)
-        except Exception:
+        except Exception as exc:
             # The old token is still valid, so nothing failed yet: statements continue to send it, and
-            # the timer or a later statement tries again after the retry delay. If the token expires
-            # first, the next statement logs in itself and gets the error.
+            # the timer or a later statement tries again after the retry delay, or after the retry
+            # time of the rate limit. If the token expires first, the next statement logs in itself
+            # and gets the error.
             failed = True
+            retry_after = exc.retry_after if isinstance(exc, Error) else None
         finally:
-            self.auth.end_renewal(key, failed)
+            self.auth.end_renewal(key, failed, retry_after)
 
     def login(self, user: str, password: str, *, endpoint: str | None = None) -> str:
         """Log in for a caller that uses the token: a statement or :meth:`Connection.login`."""
@@ -250,6 +263,7 @@ class Transport:
         return value
 
     def _login(self, user: str, password: str, *, endpoint: str | None = None) -> str:
+        key = self.auth.key
         target = endpoint or self.pool.next()
         attempt = 0
         while True:
@@ -259,10 +273,17 @@ class Transport:
             )
             try:
                 body = proto.parse_response(
-                    response.status_code, response.content, "authentication failed"
+                    response.status_code,
+                    response.content,
+                    "authentication failed",
+                    response.headers,
                 )
                 break
             except Error as exc:
+                if is_rate_limit_refusal(exc):
+                    # A login sent before the retry time is refused again.
+                    self.auth.hold_refusal(key, exc)
+                    raise
                 delay = busy_login_retry_delay(exc, attempt)
                 if delay is None:
                     raise
@@ -279,7 +300,9 @@ class Transport:
         target = self.pool.next()
         try:
             response = self._send("POST", target, proto.LOGOUT, None, token, None)
-            proto.parse_response(response.status_code, response.content, "logout failed")
+            proto.parse_response(
+                response.status_code, response.content, "logout failed", response.headers
+            )
         finally:
             self.auth.discard(token)
 

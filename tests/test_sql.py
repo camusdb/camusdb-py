@@ -69,6 +69,21 @@ from camusdb._sql import (
         ("ALTER FUNCTION slugify OWNER TO alice", StatementKind.DDL),
         ("SHOW FUNCTIONS", StatementKind.QUERY),
         ("SHOW CREATE FUNCTION slugify", StatementKind.QUERY),
+        (
+            "CREATE PROCEDURE transfer(source STRING, amount INT64) LANGUAGE csharp AS $$\n"
+            '    await Sql.Set("a", amount).ExecuteAsync("DELETE FROM t WHERE n = @a");\n$$',
+            StatementKind.DDL,
+        ),
+        (
+            "create or replace procedure purge() LANGUAGE csharp AS $p$ SELECT 1; $p$",
+            StatementKind.DDL,
+        ),
+        ("/* drop */ DROP PROCEDURE IF EXISTS transfer", StatementKind.DDL),
+        ("ALTER PROCEDURE transfer OWNER TO alice", StatementKind.DDL),
+        ("SHOW PROCEDURES", StatementKind.QUERY),
+        ("SHOW CREATE PROCEDURE transfer", StatementKind.QUERY),
+        ("CALL `order`(@id)", StatementKind.NON_QUERY),
+        ("GRANT EXECUTE ON PROCEDURE transfer TO teller", StatementKind.NON_QUERY),
         ("", StatementKind.NON_QUERY),
     ],
 )

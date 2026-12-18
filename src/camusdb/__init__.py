@@ -48,6 +48,7 @@ from .types import (
     ROWID,
     STRING,
     Binary,
+    ColumnDescription,
     ColumnType,
     Date,
     DateFromTicks,
@@ -62,7 +63,7 @@ from .types import (
     Typed,
 )
 
-__version__ = "0.2.9"
+__version__ = "0.2.10"
 
 # PEP 249 module globals.
 apilevel = "2.0"
@@ -84,6 +85,7 @@ __all__ = [
     "Backups",
     "Binary",
     "Branch",
+    "ColumnDescription",
     "ColumnType",
     "Connection",
     "CpuStats",
