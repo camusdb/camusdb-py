@@ -29,6 +29,9 @@ DEFAULT_TOKEN_LIFETIME = 600.0
 # A full or a coordinated backup copies the base image of a whole node, which takes much longer than
 # a statement.
 DEFAULT_BACKUP_TIMEOUT = 300.0
+# The longest time that a learned route is used, in milliseconds. The unit is that of the
+# connection-string key, which the other drivers read too.
+DEFAULT_ROUTING_MAX_HINT_AGE_MS = 5000.0
 
 
 @dataclass(frozen=True)
@@ -49,6 +52,11 @@ class Config:
     allow_insecure_credentials: bool = False
     backup_endpoint: str | None = None
     backup_timeout: float = DEFAULT_BACKUP_TIMEOUT
+    # "auto", "learned" or "off". See StatementRouter.for_config.
+    routing_mode: str = "auto"
+    # Pairs of a node identity and a member of endpoints. None when the driver learns the pairs.
+    routing_nodes: tuple[tuple[str, str], ...] | None = None
+    routing_max_hint_age_ms: float = DEFAULT_ROUTING_MAX_HINT_AGE_MS
 
     def with_database(self, database: str) -> Config:
         return replace(self, database=database)
@@ -78,6 +86,9 @@ _KEYS: dict[str, str] = {
     "protocol": "protocol",
     "backupendpoint": "backup_endpoint",
     "backuptimeout": "backup_timeout",
+    "routingmode": "routing_mode",
+    "routingnodes": "routing_nodes",
+    "routingmaxhintage": "routing_max_hint_age_ms",
 }
 
 # Keys of the .NET driver that tune features this driver does not have. They are accepted and have
@@ -91,9 +102,6 @@ _IGNORED_KEYS = frozenset(
         "coalescingdelay",
         "requestframes",
         "tracequerytext",
-        "routingmode",
-        "routingnodes",
-        "routingmaxhintage",
     }
 )
 
@@ -238,6 +246,17 @@ def build_config(dsn: str | None, overrides: Mapping[str, Any]) -> Config:
         backup_timeout=_positive_float(
             "backup_timeout", settings.pop("backup_timeout", DEFAULT_BACKUP_TIMEOUT)
         ),
+        routing_mode=_enum_value(
+            "routing_mode",
+            settings.pop("routing_mode", "auto"),
+            {"auto": "auto", "learned": "learned", "off": "off"},
+        ),
+        routing_nodes=_routing_nodes(settings.pop("routing_nodes", None), endpoints),
+        routing_max_hint_age_ms=_positive_float(
+            "routing_max_hint_age_ms",
+            settings.pop("routing_max_hint_age_ms", DEFAULT_ROUTING_MAX_HINT_AGE_MS),
+            unit="milliseconds",
+        ),
     )
     if config.password is not None and not config.user:
         raise ProgrammingError("a password needs a user", codes.INVALID_INPUT)
@@ -356,6 +375,36 @@ def _backup_endpoint(raw: Any) -> str | None:
     return endpoints[0]
 
 
+def _routing_nodes(raw: Any, endpoints: tuple[str, ...]) -> tuple[tuple[str, str], ...] | None:
+    """The map from node identities to endpoints, or None when the user gave none.
+
+    The text form is ``node=endpoint,node=endpoint``. A node identity is ``host:port``, so the first
+    ``=`` separates the two. An entry whose address is not in ``endpoints`` is dropped, so the map
+    cannot add a destination. A malformed entry is dropped too, as in the .NET and TypeScript drivers.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, Mapping):
+        pairs = [(str(node), str(address)) for node, address in raw.items()]
+    elif isinstance(raw, str):
+        entries = [entry for entry in raw.split(",") if entry.strip()]
+        pairs = [(node, address) for node, _, address in (e.partition("=") for e in entries)]
+    else:
+        raise ProgrammingError(
+            f"routing_nodes must be a mapping or a string, not {type(raw).__name__}",
+            codes.INVALID_INPUT,
+        )
+    if not pairs:
+        return None
+    members = {endpoint.lower(): endpoint for endpoint in endpoints}
+    nodes: dict[str, str] = {}
+    for node, address in pairs:
+        member = members.get(address.strip().rstrip("/").lower())
+        if node.strip() and member is not None:
+            nodes[node.strip()] = member
+    return tuple(sorted(nodes.items()))
+
+
 def _optional_str(value: Any, *, strip: bool = True) -> str | None:
     if value is None:
         return None
@@ -365,12 +414,12 @@ def _optional_str(value: Any, *, strip: bool = True) -> str | None:
     return text or None
 
 
-def _positive_float(name: str, value: Any) -> float:
+def _positive_float(name: str, value: Any, *, unit: str = "seconds") -> float:
     try:
         number = float(value)
     except (TypeError, ValueError):
         raise ProgrammingError(
-            f"{name} must be a number of seconds, not {value!r}", codes.INVALID_INPUT
+            f"{name} must be a number of {unit}, not {value!r}", codes.INVALID_INPUT
         ) from None
     if number <= 0:
         raise ProgrammingError(f"{name} must be greater than zero", codes.INVALID_INPUT)

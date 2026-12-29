@@ -37,6 +37,7 @@ To log a connection string without its password, use `camusdb.redact_connection_
 | `http2` | `HttpVersion=2` | `False` | Use HTTP/2. Install `camusdb-py[http2]` first. |
 | `backup_endpoint` | `BackupEndpoint` | none | The node for backup calls. See [Administration](administration.md#backups). |
 | `backup_timeout` | `BackupTimeout` | `300` | The time limit of each backup call, in seconds. |
+| `routing_mode`, `routing_nodes`, `routing_max_hint_age_ms` | `RoutingMode`, `RoutingNodes`, `RoutingMaxHintAge` | `"auto"` | See [Learned routing](routing.md#settings). |
 | `row_factory` | | tuples | See [Queries](queries.md#rows). |
 
 The driver accepts the other .NET keys, but they have no effect.
@@ -47,7 +48,8 @@ The driver accepts the other .NET keys, but they have no effect.
 conn = camusdb.connect(endpoint="http://a:5095,http://b:5095,http://c:5095", database="test")
 ```
 
-- The driver sends each statement to the next node in turn.
+- The driver learns which node leads the data of a statement, and sends the statement there. Until
+  then, it uses the next node in turn. See [Learned routing](routing.md).
 - A transaction stays on the node where it began.
 - When a node does not answer, the driver raises an `OperationalError` and skips that node for 30
   seconds. The driver does not send the request again. The error code tells you if the request was

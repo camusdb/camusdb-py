@@ -27,6 +27,9 @@ with conn.transaction():
 
 `transaction()` also works without autocommit. You cannot open a transaction inside another one.
 
+With several nodes, the transaction begins with the first statement of the block, not at the start of
+the block. See [Where a transaction begins](routing.md#where-a-transaction-begins).
+
 ## Rules from the server
 
 - **A failed statement ends the transaction.** Call `rollback()` before you run the next statement.
@@ -47,7 +50,8 @@ what the statement does. The server got the setting on 2026-11-22, and it is on 
   transaction see the change. `commit()` makes the change visible together with the rows.
   `rollback()` undoes both.
 
-To put schema statements in a transaction, use `transaction()`, which begins at once:
+To put schema statements in a transaction, use `transaction()`. A schema statement is always part of
+the transaction of its block:
 
 ```python
 with conn.transaction():

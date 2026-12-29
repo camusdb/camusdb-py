@@ -49,12 +49,14 @@ with camusdb.connect("Endpoint=http://localhost:5095;Database=test") as conn:
   databases, branches, node statistics and backups.
 - [Schema editions](https://github.com/camusdb/camusdb-py/blob/main/docs/schema-editions.md): an old
   and a new schema on one database during a deploy, and database aliases.
+- [Learned routing](https://github.com/camusdb/camusdb-py/blob/main/docs/routing.md): how the driver
+  sends a statement or a transaction to the node that leads its data.
 - [asyncio and threads](https://github.com/camusdb/camusdb-py/blob/main/docs/asyncio.md).
 
 ## Not in this version
 
 The .NET driver has these features, and this driver does not have them yet: the gRPC protocol,
-prepared statements, statement routing, pipelined transactions, OpenTelemetry, and HTTP/3.
+prepared statements, pipelined transactions, OpenTelemetry, and HTTP/3.
 
 ## Contributing
 

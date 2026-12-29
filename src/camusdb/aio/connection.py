@@ -20,6 +20,7 @@ from .._base import (
     FinalizeRetry,
     Plan,
     StreamPlan,
+    Target,
     finalize_delay,
     retry_delay,
 )
@@ -55,6 +56,9 @@ async def connect(
     allow_insecure_credentials: bool | None = None,
     backup_endpoint: str | None = None,
     backup_timeout: float | None = None,
+    routing_mode: str | None = None,
+    routing_nodes: Mapping[str, str] | str | None = None,
+    routing_max_hint_age_ms: float | None = None,
     row_factory: RowFactory | None = None,
 ) -> AsyncConnection:
     """Open an asyncio connection to CamusDB. The arguments are those of :func:`camusdb.connect`."""
@@ -76,6 +80,9 @@ async def connect(
             "allow_insecure_credentials": allow_insecure_credentials,
             "backup_endpoint": backup_endpoint,
             "backup_timeout": backup_timeout,
+            "routing_mode": routing_mode,
+            "routing_nodes": routing_nodes,
+            "routing_max_hint_age_ms": routing_max_hint_age_ms,
         },
     )
     return AsyncConnection(config, row_factory=row_factory)
@@ -101,15 +108,17 @@ class AsyncConnection:
     async def commit(self) -> None:
         state = self._state
         state.check_open()
-        txn = state.txn
-        if txn is None:
-            return
         if state.txn_failed:
             state.end_transaction()
             raise InternalError(
                 "the transaction failed and the server rolled it back: nothing was committed",
                 codes.UNKNOWN,
             )
+        txn = state.txn
+        if txn is None:
+            # A transaction() block that ran no statement can have sent no BEGIN.
+            state.end_transaction()
+            return
         try:
             body = await self._finalize(proto.COMMIT_TRANSACTION, txn)
             state.commit_timestamp = proto.parse_commit_timestamp(body)
@@ -125,6 +134,7 @@ class AsyncConnection:
         state.check_open()
         txn = state.txn
         if txn is None:
+            state.end_transaction()
             return
         failed = state.txn_failed
         try:
@@ -243,7 +253,7 @@ class AsyncConnection:
 
     @property
     def in_transaction(self) -> bool:
-        return self._state.txn is not None
+        return self._state.in_transaction
 
     def __repr__(self) -> str:
         status = "closed" if self.closed else "open"
@@ -267,11 +277,15 @@ class AsyncConnection:
         """Run a block in one transaction. See :meth:`camusdb.Connection.transaction`."""
         state = self._state
         state.check_open()
-        if state.txn is not None:
+        if state.in_transaction:
             raise ProgrammingError(
                 "a transaction is already active; commit or roll back first", codes.INVALID_INPUT
             )
-        await self._begin(state.options(isolation_level, read_only, locking))
+        options = state.options(isolation_level, read_only, locking)
+        if state.router is None:
+            await self._begin(options, self._transport.next_endpoint())
+        else:
+            state.defer_transaction(options)
         try:
             yield self
         except BaseException:
@@ -390,26 +404,32 @@ class AsyncConnection:
 
     # --- Internals for the cursor -----------------------------------------------------------------
 
-    async def _begin(self, options: proto.TransactionOptions) -> proto.TransactionHandle:
+    async def _begin(self, options: proto.TransactionOptions, endpoint: str) -> None:
         state = self._state
-        endpoint = self._transport.next_endpoint()
-        body = await self._transport.post(
-            proto.START_TRANSACTION,
-            proto.start_transaction_body(state.database, options),
-            endpoint=endpoint,
-            fallback="start transaction failed",
-        )
-        txn = proto.parse_start_transaction(body, endpoint)
+        body = proto.start_transaction_body(state.database, options)
+        try:
+            response = await self._transport.post(
+                proto.START_TRANSACTION,
+                body,
+                endpoint=endpoint,
+                fallback="start transaction failed",
+            )
+            txn = proto.parse_start_transaction(response, endpoint)
+        except Error:
+            state.statement_failed()
+            raise
         state.begin_transaction(txn)
-        return txn
 
-    async def _transaction_for(self, plan: Plan) -> proto.TransactionHandle | None:
+    async def _target_for(self, plan: Plan) -> Target:
+        """Where ``plan`` goes. When it must begin a transaction, the transaction begins there first."""
         state = self._state
         state.check_usable()
-        if plan.begins_transaction and state.needs_begin():
-            await self._begin(state.options())
-        plan.check_transaction(state.txn)
-        return state.txn
+        plan.check_transaction(state.in_transaction)
+        target = Target(state, plan, self._transport.next_endpoint)
+        options = state.options_to_begin(plan)
+        if options is not None:
+            await self._begin(options, target.endpoint)
+        return target
 
     async def _finalize(
         self, path: str, txn: proto.TransactionHandle, *, resend_lost_answer: bool = True
@@ -437,16 +457,17 @@ class AsyncConnection:
         raise AssertionError("unreachable")
 
     async def _run(self, plan: Plan) -> proto.Result:
-        txn = await self._transaction_for(plan)
-        body = plan.body(self._state, txn)
+        target = await self._target_for(plan)
+        body = plan.body(self._state, self._state.txn)
+        target.ask_for_advice(body)
         try:
-            response = await self._transport.post(
-                plan.route, body, endpoint=txn.endpoint if txn else None
-            )
-            return plan.result(response)
+            response = await self._transport.post(plan.route, body, endpoint=target.endpoint)
+            result = plan.result(response)
         except Error:
             self._state.statement_failed()
             raise
+        target.learn(response)
+        return result
 
 
 class AsyncCursor:
@@ -548,12 +569,14 @@ class AsyncCursor:
             return
         conn = self._connection
         self._state.reset()
-        txn = await conn._transaction_for(plan)
-        endpoint = txn.endpoint if txn else conn._transport.next_endpoint()
+        # The stream route sends no advice, so a stream uses a learned route but learns none.
+        endpoint = (await conn._target_for(plan)).endpoint
         decoder = proto.StreamDecoder()
         try:
             async with conn._transport.stream_lines(
-                proto.EXECUTE_QUERY_STREAM, plan.body(conn._state, txn), endpoint=endpoint
+                proto.EXECUTE_QUERY_STREAM,
+                plan.body(conn._state, conn._state.txn),
+                endpoint=endpoint,
             ) as lines:
                 header = await anext(lines, None)
                 if header is None:
@@ -584,8 +607,9 @@ class AsyncCursor:
         if not table:
             raise ProgrammingError("a table name is required", codes.INVALID_INPUT)
         values = encode_row(row)
-        if state.needs_begin():
-            await conn._begin(state.options())
+        options = state.options_to_begin()
+        if options is not None:
+            await conn._begin(options, conn._transport.next_endpoint())
         txn = state.txn
         self._state.reset()
         try:

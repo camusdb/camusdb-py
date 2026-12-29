@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import random
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
 from . import _protocol as proto
 from . import _sql, codes
 from ._codec import encode_parameters
 from ._config import Config, coerce_isolation, coerce_locking
+from ._routing import ACCEPT_VERSION, StatementRouter
 from .errors import Error, InterfaceError, InternalError, ProgrammingError, error_for_code
 from .rows import RowFactory, RowMaker, tuple_row
 from .types import ColumnDescription, IsolationLevel, Locking
@@ -169,11 +170,16 @@ class ConnectionState:
         self.database_name: str | None = config.database
         self.row_factory: RowFactory = row_factory or tuple_row
         self.closed = False
+        # None when learned routing is off.
+        self.router = StatementRouter.for_config(config)
         self._autocommit = config.autocommit
         self._isolation_level = config.isolation_level
         self._read_only = config.read_only
         self._locking = config.locking
         self.txn: proto.TransactionHandle | None = None
+        # The options of a transaction() block whose BEGIN waits for its first statement, or None.
+        # With learned routing on, that statement decides which node begins the transaction.
+        self.deferred: proto.TransactionOptions | None = None
         # True after a statement of the transaction failed. The server discarded the transaction.
         self.txn_failed = False
         # The commit timestamp of the last transaction, or None.
@@ -182,7 +188,7 @@ class ConnectionState:
     # --- Settings ---------------------------------------------------------------------------------
 
     def _check_settable(self, name: str) -> None:
-        if self.txn is not None:
+        if self.in_transaction:
             raise ProgrammingError(
                 f"cannot change {name} while a transaction is active", codes.INVALID_INPUT
             )
@@ -278,13 +284,23 @@ class ConnectionState:
         if self.txn_failed:
             raise aborted_error()
 
-    def needs_begin(self) -> bool:
-        """Whether a statement must begin the implicit transaction first (PEP 249 mode).
+    @property
+    def in_transaction(self) -> bool:
+        return self.txn is not None or self.deferred is not None
 
-        A transaction belongs to a database. Thus a connection that names no database begins no
-        implicit transaction, and each statement runs on its own, as with autocommit.
+    def options_to_begin(self, plan: Plan | None = None) -> proto.TransactionOptions | None:
+        """The options of the transaction that a statement must begin first, or None.
+
+        That is the transaction of a transaction() block that did not begin yet, or the implicit
+        transaction (PEP 249 mode). A transaction belongs to a database. Thus a connection that names
+        no database begins no implicit transaction, and each statement runs on its own, as with
+        autocommit. ``plan`` is None for the typed insert.
         """
-        return self.txn is None and not self._autocommit and self.database_name is not None
+        if self.deferred is not None:
+            return self.deferred
+        if self.txn is not None or self._autocommit or self.database_name is None:
+            return None
+        return self.options() if plan is None or plan.begins_transaction else None
 
     def statement_failed(self) -> None:
         """Record that a statement sent in the transaction failed.
@@ -292,16 +308,27 @@ class ConnectionState:
         The server discards a transaction when one of its statements fails. Thus a later statement
         must not run as if the transaction were still there. A failure before the request was sent,
         such as a value that cannot be bound, does not come here.
+
+        A deferred BEGIN that failed comes here too. The statement that sent it did not run, so the
+        rest of the block must not run without it.
         """
-        if self.txn is not None:
+        if self.in_transaction:
             self.txn_failed = True
 
     def begin_transaction(self, txn: proto.TransactionHandle) -> None:
         self.txn = txn
+        self.deferred = None
+        self.commit_timestamp = None
+
+    def defer_transaction(self, options: proto.TransactionOptions) -> None:
+        """Open a transaction() block, and let its first statement send the BEGIN."""
+        _ = self.database  # Raises now, not at the first statement, when there is no database.
+        self.deferred = options
         self.commit_timestamp = None
 
     def end_transaction(self) -> None:
         self.txn = None
+        self.deferred = None
         self.txn_failed = False
 
 
@@ -335,8 +362,8 @@ class Plan:
         # goes to the non-query endpoint, but the server never makes it part of a transaction.
         return self.kind is not _sql.StatementKind.DDL and not _sql.is_refresh(self.sql)
 
-    def check_transaction(self, txn: proto.TransactionHandle | None) -> None:
-        if txn is not None and _sql.runs_in_own_transaction(self.sql):
+    def check_transaction(self, in_transaction: bool) -> None:
+        if in_transaction and _sql.runs_in_own_transaction(self.sql):
             raise ProgrammingError(
                 "TRUNCATE runs in its own transaction, which a ROLLBACK cannot undo, so it is refused "
                 "inside a transaction. Commit or roll back first, or use autocommit",
@@ -386,6 +413,44 @@ class StreamPlan(Plan):
             autocommit,
             jsonb_as_text=True,
         )
+
+
+class Target:
+    """The endpoint of one statement, and what the driver learns from its reply.
+
+    A statement of a transaction goes to the endpoint that began the transaction. Any other statement
+    goes to the learned endpoint of its SQL text, else to the next one in ``rotation``. When it is the
+    first statement of a transaction, the transaction begins there too.
+
+    A statement of a transaction asks for advice too. The advice does not move that transaction: it
+    decides where the next one begins. The server gives advice for queries and writes only, so a DDL
+    statement always uses the rotation.
+    """
+
+    __slots__ = ("_key", "_revision", "_router", "endpoint")
+
+    def __init__(
+        self,
+        state: ConnectionState,
+        plan: Plan,
+        rotation: Callable[[], str],
+    ) -> None:
+        self._router: StatementRouter | None = None
+        learned = None
+        if state.router is not None and plan.kind is not _sql.StatementKind.DDL:
+            self._router = state.router
+            self._key = (state.statement_database, plan.sql, plan.kind)
+            learned, self._revision = state.router.select(self._key)
+        self.endpoint = state.txn.endpoint if state.txn is not None else learned or rotation()
+
+    def ask_for_advice(self, body: dict[str, Any]) -> None:
+        """Ask for advice in the reply. With routing off, the request stays as it was."""
+        if self._router is not None:
+            body["routingAcceptVersion"] = ACCEPT_VERSION
+
+    def learn(self, response: Mapping[str, Any]) -> None:
+        if self._router is not None:
+            self._router.learn(self._key, self.endpoint, response, self._revision)
 
 
 class CursorState:
